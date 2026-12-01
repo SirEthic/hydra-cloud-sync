@@ -49,10 +49,12 @@ const state = {
 
 let manifestTitles = [];
 const manifestSteamIds = new Map();
+const steamIdToTitle = new Map();
 const sseClients = new Set();
 
 const activePids = new Map();
 let sessionCandidates = [];
+let sessionExePaths = [];
 let exitSyncTimer = null;
 let pollInFlight = false;
 
@@ -133,14 +135,23 @@ function runCommand(exe, args, timeoutMs = 600000) {
 }
 
 function parseMappingYaml(filePath, gameDir) {
-  if (!fs.existsSync(filePath)) return { snapshots: [], files: [], totalSize: 0 };
+  if (!fs.existsSync(filePath)) return { canonicalName: null, snapshots: [], files: [], totalSize: 0 };
   const text = fs.readFileSync(filePath, 'utf8');
   const lines = text.split(/\r?\n/);
+  let canonicalName = null;
   const snapshots = [];
   let cur = null;
   let inFiles = false;
 
   for (const rawLine of lines) {
+    if (!canonicalName && /^name:\s+/.test(rawLine)) {
+      let n = rawLine.replace(/^name:\s+/, '').trim();
+      if (n.startsWith('"') && n.endsWith('"')) {
+        try { n = JSON.parse(n); } catch { n = n.slice(1, -1); }
+      }
+      if (n) canonicalName = n;
+      continue;
+    }
     const mName = rawLine.match(/^\s{2}-\s+name:\s+"?([^"]+)"?\s*$/);
     if (mName) {
       cur = { name: mName[1].trim(), when: null, files: [], size: 0, hasRegistry: false };
@@ -181,6 +192,7 @@ function parseMappingYaml(filePath, gameDir) {
   snapshots.sort((a, b) => (b.when || '').localeCompare(a.when || ''));
   const latest = snapshots[0];
   return {
+    canonicalName,
     snapshots: snapshots.map((s) => ({
       name: s.name,
       when: s.when,
@@ -233,23 +245,32 @@ function getGamesData() {
   const backupRoot = config.backupPath || path.join(os.homedir(), 'ludusavi-backup');
   const emuSet = new Set(config.emulatorSaveBuckets || []);
   const trackedSet = new Set(config.trackedGames || []);
-  const names = new Set([...trackedSet, ...emuSet]);
+  const hiddenSet = new Set(config.hiddenGames || []);
 
+  // Map canonical game name -> parsed backup info (handles Windows ':' -> '_' folder sanitization)
+  const backupByCanonical = new Map();
   if (fs.existsSync(backupRoot)) {
     try {
       for (const entry of fs.readdirSync(backupRoot, { withFileTypes: true })) {
-        if (entry.isDirectory() && !entry.name.startsWith('.')) names.add(entry.name);
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const dir = path.join(backupRoot, entry.name);
+        const parsed = parseMappingYaml(path.join(dir, 'mapping.yaml'), dir);
+        const canonical = parsed.canonicalName || entry.name;
+        backupByCanonical.set(canonical, parsed);
       }
     } catch {}
   }
+
+  const names = new Set([...trackedSet, ...emuSet, ...backupByCanonical.keys()]);
 
   const games = [];
   let newestBackup = null;
   let totalCloudBytes = 0;
 
   for (const name of names) {
-    const dir = path.join(backupRoot, name);
-    const parsed = parseMappingYaml(path.join(dir, 'mapping.yaml'), dir);
+    if (hiddenSet.has(name) && !emuSet.has(name)) continue;
+
+    const parsed = backupByCanonical.get(name) || { snapshots: [], files: [], totalSize: 0, latestSize: 0, lastBackupAt: null };
     const isEmu = emuSet.has(name);
     const emuMeta = EMULATOR_LABELS[name];
     totalCloudBytes += parsed.totalSize;
@@ -356,7 +377,10 @@ function loadManifestIndexAsync() {
       } else if (inSteamBlock) {
         if (line.startsWith('    id:')) {
           const idVal = line.slice(7).trim();
-          if (/^\d+$/.test(idVal)) manifestSteamIds.set(currentTitle, idVal);
+          if (/^\d+$/.test(idVal)) {
+            manifestSteamIds.set(currentTitle, idVal);
+            if (!steamIdToTitle.has(idVal)) steamIdToTitle.set(idVal, currentTitle);
+          }
           inSteamBlock = false;
         } else if (!line.startsWith('    ')) {
           inSteamBlock = false;
@@ -391,26 +415,139 @@ function searchManifest(query, limit = 16) {
   }));
 }
 
-async function resolveLudusaviTitle(candidates) {
-  const clean = [...new Set((candidates || []).map((s) => (s || '').trim()).filter((s) => s.length >= 2))];
-  for (const cand of clean) {
-    const r = await runCommand(config.ludusaviPath, ['--no-manifest-update', 'find', '--backup', '--normalized', cand], 15000);
-    if (r.code === 0 && r.stdout) {
-      const first = r.stdout.split(/\r?\n/).find((l) => l.trim());
-      if (first) return first.trim();
-    }
+function detectSteamAppIdFromExe(exePath) {
+  if (!exePath) return null;
+  const dirs = [];
+  let dir = path.dirname(exePath);
+  for (let i = 0; i < 3 && dir; i++) {
+    dirs.push(dir);
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
-  for (const cand of clean) {
-    const r = await runCommand(config.ludusaviPath, ['--no-manifest-update', 'find', '--backup', '--fuzzy', cand], 15000);
-    if (r.code === 0 && r.stdout) {
-      const first = r.stdout.split(/\r?\n/).find((l) => l.trim());
-      if (first) return first.trim();
+
+  for (const d of dirs) {
+    // Direct steam_appid.txt (in root or steam_settings)
+    for (const rel of ['steam_appid.txt', path.join('steam_settings', 'steam_appid.txt')]) {
+      const f = path.join(d, rel);
+      try {
+        if (fs.existsSync(f)) {
+          const m = fs.readFileSync(f, 'utf8').match(/\b(\d{4,8})\b/);
+          if (m) return m[1];
+        }
+      } catch {}
+    }
+
+    // Emulator config INI files (CODEX, RUNE, Goldberg, TENOKE, FLT, OnlineFix, etc.)
+    const iniNames = ['steam_emu.ini', 'codex.ini', 'rune.ini', 'tenoke.ini', 'flt.ini', 'OnlineFix.ini', 'steam_api.ini', 'steam_api64.ini', 'valve.ini'];
+    for (const ini of iniNames) {
+      const f = path.join(d, ini);
+      try {
+        if (fs.existsSync(f)) {
+          const content = fs.readFileSync(f, 'utf8');
+          const m = content.match(/^\s*(?:AppId|RealAppId|SteamAppId)\s*=\s*(\d{4,8})\b/im);
+          if (m) return m[1];
+        }
+      } catch {}
     }
   }
   return null;
 }
 
-async function performSync({ singleGame = null, candidates = null, reason = 'Manual sync' } = {}) {
+function findManifestCandidates(rawQuery, limit = 8) {
+  const q = (rawQuery || '').trim().toLowerCase();
+  if (q.length < 2) return [];
+  const exact = [];
+  const colonPrefix = [];
+  const wordPrefix = [];
+  const wordContains = [];
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const wordRe = new RegExp(`\\b${escaped}\\b`, 'i');
+
+  for (let i = 0; i < manifestTitles.length; i++) {
+    const t = manifestTitles[i];
+    const tl = t.toLowerCase();
+    if (tl === q) exact.push(t);
+    else if (tl.startsWith(q + ':') || tl.startsWith(q + ' -') || tl.startsWith(q + ' –')) colonPrefix.push(t);
+    else if (tl.startsWith(q + ' ')) wordPrefix.push(t);
+    else if (q.length >= 4 && wordRe.test(t)) wordContains.push(t);
+  }
+
+  // Prefer shorter/cleaner canonical titles within each bucket
+  const byLen = (a, b) => a.length - b.length;
+  colonPrefix.sort(byLen);
+  wordPrefix.sort(byLen);
+  wordContains.sort(byLen);
+  return [...exact, ...colonPrefix, ...wordPrefix, ...wordContains].slice(0, limit);
+}
+
+async function resolveLudusaviTitle(candidates, exePaths = []) {
+  // Stage 1: Exact Steam AppID from game folder (steam_appid.txt / steam_emu.ini / codex.ini / rune.ini)
+  for (const exe of (exePaths || [])) {
+    const appId = detectSteamAppIdFromExe(exe);
+    if (appId) {
+      const byMap = steamIdToTitle.get(appId);
+      if (byMap) {
+        addLog(`Identified Steam AppID ${appId} from game folder -> "${byMap}"`);
+        return byMap;
+      }
+      const r = await runCommand(config.ludusaviPath, ['--no-manifest-update', 'find', '--backup', '--steam-id', appId], 15000);
+      if (r.code === 0 && r.stdout) {
+        const first = r.stdout.split(/\r?\n/).find((l) => l.trim());
+        if (first) {
+          addLog(`Identified Steam AppID ${appId} via Ludusavi -> "${first.trim()}"`);
+          return first.trim();
+        }
+      }
+    }
+  }
+
+  // Stage 2: Build high-confidence title pool (exact / colon-prefix / word-prefix / normalized)
+  const clean = [...new Set((candidates || []).map((s) => (s || '').trim()).filter((s) => s.length >= 2))];
+  const pool = [];
+  const addPool = (t) => { if (t && !pool.includes(t)) pool.push(t); };
+
+  for (const cand of clean) {
+    for (const m of findManifestCandidates(cand, 6)) addPool(m);
+  }
+  for (const cand of clean) {
+    const r = await runCommand(config.ludusaviPath, ['--no-manifest-update', 'find', '--backup', '--normalized', cand], 15000);
+    if (r.code === 0 && r.stdout) {
+      for (const line of r.stdout.split(/\r?\n/)) {
+        if (line.trim()) addPool(line.trim());
+      }
+    }
+  }
+
+  if (pool.length === 0) return null;
+
+  // Stage 3: Verify which candidate(s) ACTUALLY have save files on disk (prevents false matches like "Servo")
+  const checkList = pool.slice(0, 12);
+  const preview = await runCommand(
+    config.ludusaviPath,
+    ['--no-manifest-update', 'backup', '--preview', '--no-cloud-sync', '--api', ...checkList],
+    20000
+  );
+  if (preview.code === 0 && preview.stdout) {
+    try {
+      const data = JSON.parse(preview.stdout);
+      const foundGames = data && data.games ? Object.keys(data.games) : [];
+      if (foundGames.length > 0) {
+        // Pick the highest-ranked candidate in our pool that actually has saves on disk
+        for (const p of checkList) {
+          if (foundGames.includes(p)) return p;
+        }
+        return foundGames[0];
+      }
+    } catch {}
+  }
+
+  // Fallback only if an exact/colon-prefix match existed (never random fuzzy edit-distance!)
+  const strongMatch = findManifestCandidates(clean[0], 1)[0];
+  return strongMatch || null;
+}
+
+async function performSync({ singleGame = null, candidates = null, exePaths = null, reason = 'Manual sync' } = {}) {
   if (state.syncProgress.active) return { ok: false, error: 'A sync is already running.' };
 
   state.status = 'syncing';
@@ -427,15 +564,18 @@ async function performSync({ singleGame = null, candidates = null, reason = 'Man
     const targets = new Set();
     let matchedTitle = singleGame;
 
-    if (!singleGame && candidates && candidates.length > 0) {
-      matchedTitle = await resolveLudusaviTitle(candidates);
+    if (!singleGame && ((candidates && candidates.length > 0) || (exePaths && exePaths.length > 0))) {
+      matchedTitle = await resolveLudusaviTitle(candidates, exePaths);
       if (matchedTitle) {
         addLog(`Matched exited Hydra game to "${matchedTitle}"`);
         targets.add(matchedTitle);
         if (!config.trackedGames.includes(matchedTitle)) {
           config.trackedGames.push(matchedTitle);
-          saveConfig();
         }
+        if (Array.isArray(config.hiddenGames) && config.hiddenGames.includes(matchedTitle)) {
+          config.hiddenGames = config.hiddenGames.filter((g) => g !== matchedTitle);
+        }
+        saveConfig();
       }
     }
 
@@ -700,7 +840,10 @@ function pollHydraProcesses() {
 
         const cands = extractCandidates(proc.exe, proc.title);
         for (const c of cands) { if (!sessionCandidates.includes(c)) sessionCandidates.push(c); }
-        const displayName = cands[0] || proc.name;
+        if (proc.exe && !sessionExePaths.includes(proc.exe)) sessionExePaths.push(proc.exe);
+        const appIdImmediate = detectSteamAppIdFromExe(proc.exe);
+        const immediateTitle = appIdImmediate ? steamIdToTitle.get(appIdImmediate) : null;
+        const displayName = immediateTitle || cands[0] || proc.name;
         activePids.set(proc.id, { name: proc.name, exePath: proc.exe, windowTitle: proc.title || '', displayName });
         if (exitSyncTimer) { clearTimeout(exitSyncTimer); exitSyncTimer = null; }
 
@@ -742,13 +885,16 @@ function pollHydraProcesses() {
           state.statusText = `${lastDisplay} closed — syncing in ${config.postExitDelaySeconds || 3}s...`;
           broadcastState();
           const candsToSync = [...sessionCandidates];
+          const exesToSync = [...sessionExePaths];
           sessionCandidates = [];
+          sessionExePaths = [];
           exitSyncTimer = setTimeout(() => {
             exitSyncTimer = null;
-            performSync({ candidates: candsToSync, reason: `Auto-sync after ${lastDisplay}` });
+            performSync({ candidates: candsToSync, exePaths: exesToSync, reason: `Auto-sync after ${lastDisplay}` });
           }, delayMs);
         } else {
           sessionCandidates = [];
+          sessionExePaths = [];
           state.status = 'idle';
           state.statusText = 'Watching Hydra Launcher';
           broadcastState();
@@ -831,9 +977,12 @@ function createHttpServer() {
       }
       if (!config.trackedGames.includes(name)) {
         config.trackedGames.push(name);
-        saveConfig();
-        addLog(`Added "${name}" to cloud library.`, 'SUCCESS');
       }
+      if (Array.isArray(config.hiddenGames)) {
+        config.hiddenGames = config.hiddenGames.filter((g) => g !== name);
+      }
+      saveConfig();
+      addLog(`Added "${name}" to cloud library.`, 'SUCCESS');
       sendToast('Game Added', `"${name}" is now tracked for Google Drive cloud saves.`, 'success');
       broadcastState();
       return sendJson(res, { ok: true, name });
@@ -843,8 +992,10 @@ function createHttpServer() {
       const body = await readBody(req);
       const name = (body.name || '').trim();
       config.trackedGames = (config.trackedGames || []).filter((g) => g !== name);
+      if (!Array.isArray(config.hiddenGames)) config.hiddenGames = [];
+      if (name && !config.hiddenGames.includes(name)) config.hiddenGames.push(name);
       saveConfig();
-      addLog(`Removed "${name}" from tracked library.`);
+      addLog(`Removed "${name}" from cloud library.`);
       broadcastState();
       return sendJson(res, { ok: true });
     }

@@ -18,8 +18,10 @@
     "Star Wars Outlaws",
     "Pacific Drive",
     "Lethal Company",
-    "Over the Hill"
+    "Over the Hill",
+    "Sekiro: Shadows Die Twice"
   ],
+  "hiddenGames": [],
   "ignoredProcessNames": [
     "hydra.exe",
     "conhost.exe",
