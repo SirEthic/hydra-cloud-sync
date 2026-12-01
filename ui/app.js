@@ -155,8 +155,9 @@ function renderSidebarGames() {
   const container = $('sidebar-games');
   container.innerHTML = currentState.games.map((g) => {
     const active = currentView === 'detail' && selectedGameName === g.name;
-    const thumb = g.capsuleUrl || g.coverUrl
-      ? `<div class="sidebar-game-thumb"><img src="${escapeHtml(g.capsuleUrl || g.coverUrl)}" alt="" onerror="this.parentNode.textContent='${escapeHtml(monogram(g.displayName))}'"></div>`
+    const iconSrc = g.iconUrl || g.coverUrl;
+    const thumb = iconSrc
+      ? `<div class="sidebar-game-thumb"><img src="${escapeHtml(iconSrc)}" alt="" onerror="this.parentNode.textContent='${escapeHtml(monogram(g.displayName))}'"></div>`
       : `<div class="sidebar-game-thumb">${escapeHtml(monogram(g.displayName))}</div>`;
 
     return `

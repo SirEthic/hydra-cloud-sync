@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -9,6 +10,7 @@ const { spawn, execFile } = require('child_process');
 const ROOT_DIR = __dirname;
 const UI_DIR = path.join(ROOT_DIR, 'ui');
 const CONFIG_PATH = path.join(ROOT_DIR, 'config.json');
+const ICON_CACHE_PATH = path.join(ROOT_DIR, 'icon-cache.json');
 const LOG_PATH = path.join(ROOT_DIR, 'sync.log');
 const APPDATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
@@ -19,12 +21,72 @@ const RCLONE_CONFIG_PATH = path.join(APPDATA, 'rclone', 'rclone.conf');
 const STARTUP_LNK = path.join(APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'HydraCloudSync.lnk');
 
 const EMULATOR_LABELS = {
-  'Hydra - Goldberg UplayEmu Saves': { short: 'Goldberg UplayEmu', sub: 'Ubisoft / Star Wars Outlaws & Uplay emu saves', steamId: '2842040' },
-  'Hydra - Goldberg SteamEmu Saves': { short: 'Goldberg SteamEmu', sub: 'Goldberg & GSE Steam emulator saves', steamId: null },
-  'Hydra - RUNE & CODEX Saves': { short: 'RUNE & CODEX', sub: 'RUNE and CODEX Steam emulator saves', steamId: null },
-  'Hydra - OnlineFix Saves': { short: 'OnlineFix', sub: 'OnlineFix multiplayer & co-op saves', steamId: null },
-  'Hydra - EMPRESS & Other Emu Saves': { short: 'EMPRESS & Other Emus', sub: 'EMPRESS, RLD!, and uPlay emulator saves', steamId: null }
+  'Hydra - Goldberg UplayEmu Saves': {
+    short: 'Goldberg UplayEmu',
+    sub: 'Ubisoft / Uplay emulator save folder',
+    iconUrl: '/logos/emu-uplay.svg',
+    coverUrl: '/logos/banner-uplay.svg',
+    heroUrl: '/logos/banner-uplay.svg'
+  },
+  'Hydra - Goldberg SteamEmu Saves': {
+    short: 'Goldberg SteamEmu',
+    sub: 'Goldberg & GSE Steam emulator save folder',
+    iconUrl: '/logos/emu-goldberg.svg',
+    coverUrl: '/logos/banner-goldberg.svg',
+    heroUrl: '/logos/banner-goldberg.svg'
+  },
+  'Hydra - RUNE & CODEX Saves': {
+    short: 'RUNE & CODEX',
+    sub: 'RUNE and CODEX Steam emulator save folders',
+    iconUrl: '/logos/emu-rune.svg',
+    coverUrl: '/logos/banner-rune.svg',
+    heroUrl: '/logos/banner-rune.svg'
+  },
+  'Hydra - OnlineFix Saves': {
+    short: 'OnlineFix',
+    sub: 'OnlineFix multiplayer & co-op save folders',
+    iconUrl: '/logos/emu-onlinefix.svg',
+    coverUrl: '/logos/banner-onlinefix.svg',
+    heroUrl: '/logos/banner-onlinefix.svg'
+  },
+  'Hydra - EMPRESS & Other Emu Saves': {
+    short: 'EMPRESS & Other Emus',
+    sub: 'EMPRESS, RLD!, and uPlay emulator save folders',
+    iconUrl: '/logos/emu-empress.svg',
+    coverUrl: '/logos/banner-empress.svg',
+    heroUrl: '/logos/banner-empress.svg'
+  }
 };
+
+let iconCache = {};
+try {
+  if (fs.existsSync(ICON_CACHE_PATH)) iconCache = JSON.parse(fs.readFileSync(ICON_CACHE_PATH, 'utf8'));
+} catch {}
+const pendingIconFetches = new Set();
+
+function fetchSteamSquareIconAsync(steamId) {
+  const id = String(steamId || '');
+  if (!id || iconCache[id] || pendingIconFetches.has(id)) return;
+  pendingIconFetches.add(id);
+  const req = https.get(`https://api.steamcmd.net/v1/info/${id}`, { timeout: 8000 }, (res) => {
+    let body = '';
+    res.on('data', (c) => { body += c; });
+    res.on('end', () => {
+      pendingIconFetches.delete(id);
+      try {
+        const json = JSON.parse(body);
+        const hash = json && json.data && json.data[id] && json.data[id].common && json.data[id].common.icon;
+        if (hash) {
+          iconCache[id] = `https://cdn.fastly.steamstatic.com/steamcommunity/public/images/apps/${id}/${hash}.jpg`;
+          fs.writeFileSync(ICON_CACHE_PATH, JSON.stringify(iconCache, null, 2) + '\n', 'utf8');
+          broadcastState();
+        }
+      } catch {}
+    });
+  });
+  req.on('error', () => pendingIconFetches.delete(id));
+  req.on('timeout', () => { req.destroy(); pendingIconFetches.delete(id); });
+}
 
 let config = loadConfig();
 const PORT = config.port || 47821;
@@ -230,11 +292,14 @@ function hasCustomGdriveClientId() {
   }
 }
 
-function getSteamArt(steamId) {
-  if (!steamId) return { steamId: null, coverUrl: null, heroUrl: null, capsuleUrl: null };
-  const base = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${steamId}`;
+function getSteamArt(steamId, fetchIcon = false) {
+  if (!steamId) return { steamId: null, iconUrl: null, coverUrl: null, heroUrl: null, capsuleUrl: null };
+  const id = String(steamId);
+  const base = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${id}`;
+  if (fetchIcon && !iconCache[id]) fetchSteamSquareIconAsync(id);
   return {
-    steamId: String(steamId),
+    steamId: id,
+    iconUrl: iconCache[id] || null,
     coverUrl: `${base}/header.jpg`,
     heroUrl: `${base}/library_hero.jpg`,
     capsuleUrl: `${base}/capsule_231x87.jpg`
@@ -279,8 +344,10 @@ function getGamesData() {
     }
     if (isEmu && parsed.snapshots.length === 0) continue;
 
-    const steamId = isEmu ? (emuMeta && emuMeta.steamId) : (manifestSteamIds.get(name) || null);
-    const art = getSteamArt(steamId);
+    const steamId = isEmu ? null : (manifestSteamIds.get(name) || null);
+    const art = isEmu && emuMeta
+      ? { steamId: null, iconUrl: emuMeta.iconUrl, coverUrl: emuMeta.coverUrl, heroUrl: emuMeta.heroUrl, capsuleUrl: emuMeta.iconUrl }
+      : getSteamArt(steamId, true);
 
     games.push({
       name,

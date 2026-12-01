@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 215">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1c140d"/>
+      <stop offset="50%" stop-color="#2e1e10"/>
+      <stop offset="100%" stop-color="#140e09"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="46%" r="50%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="460" height="215" fill="url(#bg)"/>
+  <rect width="460" height="215" fill="url(#glow)"/>
+  <g transform="translate(230 94)">
+    <polygon points="0,-42 42,0 0,42 -42,0" fill="none" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="2"/>
+    <polygon points="0,-31 31,0 0,31 -31,0" fill="none" stroke="#fde68a" stroke-width="3.5" stroke-linejoin="round"/>
+    <path d="M-9,-14 V14 M-9,-13 H4 A7,7 0 0 1 4,1 H-9 M1,1 L11,14" fill="none" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="230" y="170" text-anchor="middle" fill="#fde68a" font-family="Segoe UI, sans-serif" font-size="13" font-weight="700" letter-spacing="4">RUNE &amp; CODEX</text>
+</svg>
