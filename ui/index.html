@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hydra Cloud</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="window-frame">
+    <!-- Custom Hydra-style Frameless Window Bar -->
+    <div class="titlebar">
+      <div class="titlebar-brand">
+        <div class="titlebar-logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#f5f5f5" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>
+          </svg>
+        </div>
+        <span class="titlebar-name">Hydra Cloud</span>
+        <span class="titlebar-tag">Google Drive</span>
+      </div>
+      <div class="titlebar-controls" id="window-controls">
+        <button class="win-btn" id="win-min" title="Minimize">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><line x1="3" y1="8.5" x2="13" y2="8.5"/></svg>
+        </button>
+        <button class="win-btn" id="win-max" title="Maximize">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>
+        </button>
+        <button class="win-btn win-close" id="win-close" title="Close to System Tray">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="app-shell">
+      <!-- Hydra-style Sidebar -->
+      <aside class="sidebar">
+        <div class="profile-card">
+          <div class="profile-avatar">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+            <span class="profile-dot" id="profile-dot"></span>
+          </div>
+          <div class="profile-info">
+            <div class="profile-name" id="profile-name">Google Drive</div>
+            <div class="profile-sub" id="profile-sub">HydraCloudSaves</div>
+          </div>
+        </div>
+
+        <nav class="nav">
+          <button class="nav-item active" data-view="library">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span>Library</span>
+            <span class="nav-badge" id="nav-game-count">0</span>
+          </button>
+          <button class="nav-item" data-view="activity">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span>Activity</span>
+          </button>
+          <button class="nav-item" data-view="settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>Settings</span>
+          </button>
+        </nav>
+
+        <!-- Sidebar Quick Library List -->
+        <div class="sidebar-section">
+          <div class="sidebar-section-header">
+            <span>My Cloud Saves</span>
+            <button class="sidebar-add-btn" id="sidebar-add-btn" title="Add Game">+</button>
+          </div>
+          <div class="sidebar-games" id="sidebar-games"></div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="hydra-link-card">
+            <div class="hydra-link-left">
+              <span class="dot" id="hydra-dot"></span>
+              <div style="min-width:0;">
+                <div style="font-size:12px;font-weight:600;color:var(--text-bright);">Hydra Launcher</div>
+                <div style="font-size:11px;color:var(--text-muted);" id="hydra-state-text">Standby</div>
+              </div>
+            </div>
+            <button class="mini-btn" id="btn-launch-hydra" style="padding:4px 8px;">Open</button>
+          </div>
+          <div class="sidebar-quick-links">
+            <button class="mini-btn" id="btn-open-drive">Google Drive</button>
+            <button class="mini-btn" id="btn-open-ludusavi">Ludusavi</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Panel -->
+      <div class="main">
+        <header class="topbar">
+          <div class="topbar-left">
+            <div class="status-pill">
+              <span class="dot idle" id="status-dot"></span>
+              <span id="status-text">Watching Hydra Launcher</span>
+            </div>
+          </div>
+          <div class="topbar-actions">
+            <button class="btn" id="btn-pull">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              Pull from Drive
+            </button>
+            <button class="btn btn-primary" id="btn-sync-all">
+              <svg id="sync-all-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+              Sync All Now
+            </button>
+          </div>
+        </header>
+
+        <div class="sync-bar-wrap">
+          <div class="sync-bar" id="sync-bar"></div>
+        </div>
+
+        <main class="content">
+          <!-- View: Library Grid -->
+          <section class="view active" id="view-library">
+            <div class="stats-strip">
+              <div class="stat-card">
+                <div class="stat-label">Protected Saves</div>
+                <div class="stat-value" id="stat-games">—</div>
+                <div class="stat-sub">Backed up on Google Drive</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label">Cloud Storage</div>
+                <div class="stat-value" id="stat-size">—</div>
+                <div class="stat-sub" id="stat-folder">My Drive / HydraCloudSaves</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label">Last Synced</div>
+                <div class="stat-value" id="stat-last">—</div>
+                <div class="stat-sub" id="stat-retention">3 snapshots per game</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label">Auto-Sync on Exit</div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-top:2px;">
+                  <div class="stat-value" id="stat-autosync-label" style="font-size:17px;">Enabled</div>
+                  <label class="switch">
+                    <input type="checkbox" id="quick-autosync" checked>
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div class="stat-sub">Runs when Hydra game closes</div>
+              </div>
+            </div>
+
+            <div class="section-toolbar">
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input class="input" id="filter-search" placeholder="Search your cloud library...">
+              </div>
+              <div class="filter-pills">
+                <button class="pill active" data-filter="all">All</button>
+                <button class="pill" data-filter="games">Games</button>
+                <button class="pill" data-filter="emu">Emulator Saves</button>
+              </div>
+              <button class="btn" id="btn-open-add">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                Add Game
+              </button>
+            </div>
+
+            <div class="games-grid" id="games-grid"></div>
+          </section>
+
+          <!-- View: Hydra-style Hero Game Detail -->
+          <section class="view view-flush" id="view-detail"></section>
+
+          <!-- View: Activity -->
+          <section class="view" id="view-activity">
+            <div style="margin-bottom:16px;">
+              <h2 style="font-size:18px;font-weight:700;color:var(--text-bright);">Activity</h2>
+              <p style="font-size:12.5px;color:var(--text-muted);margin-top:2px;">Live log of Hydra game launches, local snapshots, and Google Drive syncs.</p>
+            </div>
+            <div class="log-list" id="log-list"></div>
+          </section>
+
+          <!-- View: Settings -->
+          <section class="view" id="view-settings">
+            <div class="settings-grid">
+              <div class="panel">
+                <div class="panel-title">General & Automation</div>
+                <div class="panel-desc">Configure how Hydra Cloud runs alongside Hydra Launcher.</div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-name">Auto-sync when a Hydra game exits</div>
+                    <div class="setting-hint">Automatically backs up saves and uploads to Google Drive right after closing a game.</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="set-autosync">
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-name">Start silently with Windows</div>
+                    <div class="setting-hint">Launches in your system tray on boot so your saves are always protected.</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="set-startup">
+                    <span class="slider"></span>
+                  </label>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <div class="setting-name">Save version history</div>
+                    <div class="setting-hint">Number of compressed ZIP snapshots to keep per game on Google Drive.</div>
+                  </div>
+                  <select class="select" id="set-retention">
+                    <option value="1">1 snapshot</option>
+                    <option value="3">3 snapshots (Recommended)</option>
+                    <option value="5">5 snapshots</option>
+                    <option value="10">10 snapshots</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-title">Google Drive Speed Boost <span id="client-id-badge" class="badge badge-pending" style="margin-left:8px;">Shared API Key</span></div>
+                <div class="panel-desc">
+                  Optional: Paste your own free Google Cloud OAuth Client ID & Secret to bypass Rclone's shared rate limit for near-instant uploads.
+                </div>
+                <div class="form-grid">
+                  <div>
+                    <label class="label">Google OAuth Client ID</label>
+                    <input class="input" id="set-gdrive-id" placeholder="xxxxx.apps.googleusercontent.com">
+                  </div>
+                  <div>
+                    <label class="label">Google OAuth Client Secret</label>
+                    <input class="input" id="set-gdrive-secret" type="password" placeholder="GOCSPX-...">
+                  </div>
+                  <div style="display:flex;justify-content:flex-end;margin-top:4px;">
+                    <button class="btn btn-primary btn-sm" id="btn-save-gdrive">Save Credentials</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Game Modal -->
+  <div class="backdrop" id="modal-add">
+    <div class="modal">
+      <div class="modal-header">
+        <div style="font-weight:700;font-size:15px;color:var(--text-bright);">Add Game to Cloud Library</div>
+        <button class="btn btn-ghost btn-sm" id="close-add">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="db">Search Games (<span id="manifest-count">50k+</span>)</button>
+          <button class="tab-btn" data-tab="custom">Custom Save Folder</button>
+        </div>
+
+        <div id="tab-db">
+          <label class="label">Search by game title (automatic save path detection)</label>
+          <input class="input" id="db-search-input" placeholder="e.g. Elden Ring, Cyberpunk 2077, Red Dead Redemption 2...">
+          <div class="search-results" id="db-search-results">
+            <div style="color:var(--text-dim);font-size:12.5px;padding:12px 4px;">Start typing a game title to search the save-location database.</div>
+          </div>
+        </div>
+
+        <div id="tab-custom" style="display:none;">
+          <div class="form-grid">
+            <div>
+              <label class="label">Game Title</label>
+              <input class="input" id="custom-game-name" placeholder="e.g. My Indie Game">
+            </div>
+            <div>
+              <label class="label">Save Folder Path</label>
+              <div class="input-row">
+                <input class="input" id="custom-game-path" placeholder="C:\Users\...\Saves">
+                <button class="btn btn-sm" id="btn-browse-folder" type="button">Browse...</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer" id="add-modal-footer" style="display:none;">
+        <button class="btn btn-sm" id="cancel-custom">Cancel</button>
+        <button class="btn btn-primary btn-sm" id="save-custom">Add & Track Game</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "name": "hydra-cloud-sync",
+  "version": "1.0.0",
+  "description": "Hydra-styled Google Drive Cloud Saves desktop app for Hydra Launcher",
+  "main": "electron-main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {
+    "electron": "^35.0.0"
+  }
+}

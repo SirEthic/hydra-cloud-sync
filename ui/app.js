@@ -1,0 +1,528 @@
+'use strict';
+
+let currentState = null;
+let currentView = 'library'; // library | detail | activity | settings
+let activeFilter = 'all';
+let searchQuery = '';
+let selectedGameName = null;
+
+const $ = (id) => document.getElementById(id);
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  let n = bytes;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n >= 10 || i === 0 ? n.toFixed(0) : n.toFixed(1)} ${units[i]}`;
+}
+
+function timeAgo(iso) {
+  if (!iso) return 'Never';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '—';
+  const sec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if (sec < 45) return 'Just now';
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
+  return `${Math.floor(sec / 86400)}d ago`;
+}
+
+function formatDateTime(iso) {
+  if (!iso) return 'Unknown date';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+}
+
+function monogram(name) {
+  const words = name.replace(/[^a-zA-Z0-9\s]/g, '').trim().split(/\s+/).filter(Boolean);
+  if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+  return (name.slice(0, 2) || 'GS').toUpperCase();
+}
+
+function showToast(title, body, type = 'info') {
+  const stack = $('toast-stack');
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.innerHTML = `<div class="toast-title">${escapeHtml(title)}</div><div class="toast-body">${escapeHtml(body)}</div>`;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transform = 'translateY(6px)';
+    el.style.transition = 'all 0.2s ease';
+    setTimeout(() => el.remove(), 220);
+  }, 4000);
+}
+
+async function apiPost(url, data = {}) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
+  });
+  return res.json();
+}
+
+// Native Electron window controls
+if (window.hydraApp && window.hydraApp.isElectron) {
+  $('win-min').addEventListener('click', () => window.hydraApp.minimize());
+  $('win-max').addEventListener('click', () => window.hydraApp.toggleMaximize());
+  $('win-close').addEventListener('click', () => window.hydraApp.closeToTray());
+} else {
+  $('window-controls').style.display = 'none';
+  $('btn-browse-folder').style.display = 'none';
+}
+
+function switchView(view, gameName = null) {
+  currentView = view;
+  if (view === 'detail' && gameName) selectedGameName = gameName;
+  else if (view !== 'detail') selectedGameName = null;
+
+  document.querySelectorAll('.nav-item').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === view);
+  });
+  document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
+  const target = $(`view-${view}`);
+  if (target) target.classList.add('active');
+
+  renderSidebarGames();
+  if (view === 'detail' && selectedGameName) renderDetailView(selectedGameName);
+}
+
+function renderAll(st) {
+  currentState = st;
+
+  // Status indicators
+  const dot = $('status-dot');
+  dot.className = `dot ${st.status || 'idle'}`;
+  $('status-text').textContent = st.statusText || 'Watching Hydra Launcher';
+
+  const pDot = $('profile-dot');
+  pDot.className = `profile-dot ${st.status || 'idle'}`;
+  $('profile-name').textContent = st.username || 'Google Drive';
+  $('profile-sub').textContent = `Drive / ${st.config.cloudFolder}`;
+
+  const syncing = !!(st.syncProgress && st.syncProgress.active);
+  $('sync-bar').classList.toggle('active', syncing);
+  $('btn-sync-all').disabled = syncing;
+  $('btn-pull').disabled = syncing;
+  $('sync-all-icon').classList.toggle('spin', syncing);
+
+  // Hydra connection card
+  const hDot = $('hydra-dot');
+  hDot.className = `dot ${st.hydraRunning ? (st.activeGame ? 'playing' : 'idle') : ''}`;
+  $('hydra-state-text').textContent = st.activeGame
+    ? `Playing ${st.activeGame.displayName}`
+    : (st.hydraRunning ? 'Connected' : 'Not running');
+
+  // Stats
+  $('nav-game-count').textContent = st.games.length;
+  $('stat-games').textContent = `${st.protectedCount} / ${st.games.length}`;
+  $('stat-size').textContent = formatBytes(st.totalCloudBytes);
+  $('stat-folder').textContent = `My Drive / ${st.config.cloudFolder}`;
+  $('stat-last').textContent = timeAgo(st.lastSyncAt);
+  $('stat-retention').textContent = `${st.config.retentionFull} snapshot${st.config.retentionFull === 1 ? '' : 's'} per game`;
+  $('stat-autosync-label').textContent = st.config.autoSyncOnExit ? 'Enabled' : 'Paused';
+  $('quick-autosync').checked = !!st.config.autoSyncOnExit;
+
+  // Settings
+  $('set-autosync').checked = !!st.config.autoSyncOnExit;
+  $('set-startup').checked = !!st.config.startWithWindows;
+  $('set-retention').value = String(st.config.retentionFull || 3);
+  const cidBadge = $('client-id-badge');
+  if (st.config.hasCustomClientId) {
+    cidBadge.className = 'badge badge-synced';
+    cidBadge.textContent = 'Personal Fast Key';
+  } else {
+    cidBadge.className = 'badge badge-pending';
+    cidBadge.textContent = 'Shared API Key';
+  }
+  if (st.manifestCount > 0) $('manifest-count').textContent = st.manifestCount.toLocaleString();
+
+  renderSidebarGames();
+  renderGamesGrid();
+  renderLogs();
+  if (currentView === 'detail' && selectedGameName) renderDetailView(selectedGameName);
+}
+
+function renderSidebarGames() {
+  if (!currentState) return;
+  const container = $('sidebar-games');
+  container.innerHTML = currentState.games.map((g) => {
+    const active = currentView === 'detail' && selectedGameName === g.name;
+    const thumb = g.capsuleUrl || g.coverUrl
+      ? `<div class="sidebar-game-thumb"><img src="${escapeHtml(g.capsuleUrl || g.coverUrl)}" alt="" onerror="this.parentNode.textContent='${escapeHtml(monogram(g.displayName))}'"></div>`
+      : `<div class="sidebar-game-thumb">${escapeHtml(monogram(g.displayName))}</div>`;
+
+    return `
+      <button class="sidebar-game-item ${active ? 'active' : ''}" data-game="${escapeHtml(g.name)}">
+        ${thumb}
+        <span class="sidebar-game-name">${escapeHtml(g.displayName)}</span>
+        <span class="sync-tiny-dot ${g.hasBackup ? '' : 'pending'}"></span>
+      </button>
+    `;
+  }).join('');
+
+  container.querySelectorAll('.sidebar-game-item').forEach((btn) => {
+    btn.addEventListener('click', () => switchView('detail', btn.dataset.game));
+  });
+}
+
+function renderGamesGrid() {
+  if (!currentState) return;
+  const grid = $('games-grid');
+  const q = searchQuery.trim().toLowerCase();
+  const syncing = !!(currentState.syncProgress && currentState.syncProgress.active);
+
+  const list = currentState.games.filter((g) => {
+    if (activeFilter === 'games' && g.isEmulatorBucket) return false;
+    if (activeFilter === 'emu' && !g.isEmulatorBucket) return false;
+    if (q && !g.displayName.toLowerCase().includes(q) && !g.name.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  if (list.length === 0) {
+    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No matching games found. Click <strong>Add Game</strong> to track any game.</div>`;
+    return;
+  }
+
+  grid.innerHTML = list.map((g) => {
+    const badgeHtml = g.isEmulatorBucket
+      ? `<span class="badge badge-emu">Emulator Saves</span>`
+      : (g.hasBackup
+        ? `<span class="badge badge-synced">Synced</span>`
+        : `<span class="badge badge-pending">Pending</span>`);
+
+    const coverHtml = g.coverUrl
+      ? `<img class="game-cover-img" src="${escapeHtml(g.coverUrl)}" alt="${escapeHtml(g.displayName)}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';">
+         <div class="game-cover-fallback" style="display:none;"><div class="game-cover-fallback-mono">${escapeHtml(monogram(g.displayName))}</div><div class="game-cover-fallback-tag">${g.isEmulatorBucket ? 'Emulator Bucket' : 'Cloud Save'}</div></div>`
+      : `<div class="game-cover-fallback"><div class="game-cover-fallback-mono">${escapeHtml(monogram(g.displayName))}</div><div class="game-cover-fallback-tag">${g.isEmulatorBucket ? 'Emulator Bucket' : 'Cloud Save'}</div></div>`;
+
+    return `
+      <div class="game-card" data-game="${escapeHtml(g.name)}">
+        <div class="game-cover-wrap">
+          ${coverHtml}
+          <div class="game-cover-vignette"></div>
+          <div class="cover-badge-top">${badgeHtml}</div>
+          <button class="cover-sync-fab js-quick-sync" data-game="${escapeHtml(g.name)}" title="Sync to Google Drive" ${syncing ? 'disabled' : ''}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          </button>
+        </div>
+        <div class="game-card-body">
+          <div class="game-card-title" title="${escapeHtml(g.displayName)}">${escapeHtml(g.displayName)}</div>
+          <div class="game-card-meta">
+            <span>${g.hasBackup ? formatBytes(g.totalSize) : 'Not backed up'} • ${g.snapshots.length} snap${g.snapshots.length === 1 ? '' : 's'}</span>
+            <span>${timeAgo(g.lastBackupAt)}</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  grid.querySelectorAll('.game-card').forEach((card) => {
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('.js-quick-sync')) return;
+      switchView('detail', card.dataset.game);
+    });
+  });
+
+  grid.querySelectorAll('.js-quick-sync').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      apiPost('/api/sync', { game: btn.dataset.game });
+    });
+  });
+}
+
+function renderDetailView(gameName) {
+  if (!currentState) return;
+  const g = currentState.games.find((x) => x.name === gameName);
+  if (!g) { switchView('library'); return; }
+
+  const syncing = !!(currentState.syncProgress && currentState.syncProgress.active);
+  const heroImg = g.heroUrl || g.coverUrl;
+  const latestSnap = g.snapshots[0] || null;
+  const firstFile = g.files[0] ? g.files[0].path : null;
+
+  const snapsHtml = g.snapshots.length > 0
+    ? g.snapshots.map((s, idx) => `
+        <div class="snapshot-row">
+          <div>
+            <div style="font-weight:600;color:var(--text-bright);font-size:13px;">
+              ${idx === 0 ? 'Latest Cloud Snapshot' : `Snapshot #${g.snapshots.length - idx}`}
+            </div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+              ${escapeHtml(formatDateTime(s.when))} • ${formatBytes(s.archiveSize)} • ${s.filesCount} file${s.filesCount === 1 ? '' : 's'}
+            </div>
+          </div>
+          <button class="btn btn-sm js-restore-snap" data-game="${escapeHtml(g.name)}" data-snap="${escapeHtml(s.name)}" ${syncing ? 'disabled' : ''}>
+            Restore
+          </button>
+        </div>
+      `).join('')
+    : `<div class="empty-state" style="padding:26px;">No backups yet. Click <strong>Backup to Drive</strong> above to create your first snapshot.</div>`;
+
+  const filesHtml = g.files.length > 0
+    ? g.files.map((f) => `
+        <div class="file-row">
+          <span class="file-path" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
+          <span style="font-size:11px;color:var(--text-dim);flex-shrink:0;">${formatBytes(f.size)}</span>
+        </div>
+      `).join('')
+    : `<div style="font-size:12.5px;color:var(--text-dim);padding:8px 0;">Save file paths will appear here after the first backup.</div>`;
+
+  $('view-detail').innerHTML = `
+    <div class="hero-header">
+      ${heroImg ? `<img class="hero-bg" src="${escapeHtml(heroImg)}" alt="" onerror="this.style.display='none'">` : ''}
+      <div class="hero-overlay"></div>
+      <div class="hero-top">
+        <button class="btn btn-sm" id="btn-back-lib" style="background:rgba(18,18,18,0.75);backdrop-filter:blur(6px);">
+          ← Library
+        </button>
+        ${g.hasBackup ? `<span class="badge badge-synced">Synced on Google Drive</span>` : `<span class="badge badge-pending">Not Synced Yet</span>`}
+      </div>
+      <div class="hero-bottom">
+        <div>
+          <div class="hero-title">${escapeHtml(g.displayName)}</div>
+          <div class="hero-sub">${escapeHtml(g.subtitle)}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="hydra-action-bar">
+      <div class="action-bar-info">
+        <div>Last backup: <strong>${timeAgo(g.lastBackupAt)}</strong></div>
+        <div>Storage: <strong>${formatBytes(g.totalSize)}</strong></div>
+        <div>Snapshots: <strong>${g.snapshots.length} / ${currentState.config.retentionFull}</strong></div>
+      </div>
+      <div class="action-bar-btns">
+        ${firstFile ? `<button class="btn btn-sm" id="btn-detail-folder">Open Folder</button>` : ''}
+        ${latestSnap ? `<button class="btn btn-sm" id="btn-detail-restore-latest" ${syncing ? 'disabled' : ''}>Restore Latest</button>` : ''}
+        ${!g.isEmulatorBucket ? `<button class="btn btn-danger btn-sm" id="btn-detail-untrack">Untrack</button>` : ''}
+        <button class="btn btn-primary btn-sm" id="btn-detail-sync" ${syncing ? 'disabled' : ''}>
+          ${syncing ? 'Syncing...' : 'Backup to Drive'}
+        </button>
+      </div>
+    </div>
+
+    <div class="detail-grid">
+      <div class="panel">
+        <div class="panel-title">Version History</div>
+        <div class="panel-desc">Roll back to any saved snapshot stored in Google Drive.</div>
+        ${snapsHtml}
+      </div>
+      <div class="panel">
+        <div class="panel-title">Protected Save Files (${g.totalFilesCount})</div>
+        <div class="panel-desc">Files automatically captured for this game.</div>
+        <div style="max-height:340px;overflow-y:auto;">${filesHtml}</div>
+      </div>
+    </div>
+  `;
+
+  $('btn-back-lib').addEventListener('click', () => switchView('library'));
+  $('btn-detail-sync').addEventListener('click', () => apiPost('/api/sync', { game: g.name }));
+
+  const folderBtn = $('btn-detail-folder');
+  if (folderBtn && firstFile) {
+    folderBtn.addEventListener('click', () => apiPost('/api/games/open-folder', { path: firstFile }));
+  }
+
+  const restoreLatestBtn = $('btn-detail-restore-latest');
+  if (restoreLatestBtn && latestSnap) {
+    restoreLatestBtn.addEventListener('click', async () => {
+      if (!confirm(`Restore "${g.displayName}" from the latest snapshot (${formatDateTime(latestSnap.when)})?\n\nThis overwrites your current local save files.`)) return;
+      await apiPost('/api/restore', { game: g.name, backup: latestSnap.name });
+    });
+  }
+
+  const untrackBtn = $('btn-detail-untrack');
+  if (untrackBtn) {
+    untrackBtn.addEventListener('click', async () => {
+      await apiPost('/api/games/remove', { name: g.name });
+      switchView('library');
+    });
+  }
+
+  $('view-detail').querySelectorAll('.js-restore-snap').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!confirm(`Restore "${g.displayName}" from this snapshot?\n\nThis overwrites your current local save files.`)) return;
+      await apiPost('/api/restore', { game: btn.dataset.game, backup: btn.dataset.snap });
+    });
+  });
+}
+
+function renderLogs() {
+  if (!currentState) return;
+  const list = $('log-list');
+  if (!currentState.logs || currentState.logs.length === 0) {
+    list.innerHTML = `<div class="empty-state">No sync activity yet.</div>`;
+    return;
+  }
+  list.innerHTML = currentState.logs.map((l) => `
+    <div class="log-item">
+      <span class="log-time">${escapeHtml(formatDateTime(l.ts))}</span>
+      <span class="log-tag ${escapeHtml(l.level)}">${escapeHtml(l.level)}</span>
+      <span class="log-msg">${escapeHtml(l.message)}</span>
+    </div>
+  `).join('');
+}
+
+// Navigation
+document.querySelectorAll('.nav-item').forEach((btn) => {
+  btn.addEventListener('click', () => switchView(btn.dataset.view));
+});
+
+// Filters
+document.querySelectorAll('.pill').forEach((p) => {
+  p.addEventListener('click', () => {
+    document.querySelectorAll('.pill').forEach((x) => x.classList.remove('active'));
+    p.classList.add('active');
+    activeFilter = p.dataset.filter;
+    renderGamesGrid();
+  });
+});
+
+$('filter-search').addEventListener('input', (e) => {
+  searchQuery = e.target.value;
+  renderGamesGrid();
+});
+
+// Global buttons
+$('btn-sync-all').addEventListener('click', () => apiPost('/api/sync', {}));
+$('btn-pull').addEventListener('click', () => apiPost('/api/pull', {}));
+$('btn-open-drive').addEventListener('click', () => apiPost('/api/open-drive', {}));
+$('btn-open-ludusavi').addEventListener('click', () => apiPost('/api/open-ludusavi', {}));
+$('btn-launch-hydra').addEventListener('click', () => apiPost('/api/open-hydra', {}));
+
+// Settings
+$('quick-autosync').addEventListener('change', (e) => apiPost('/api/settings', { autoSyncOnExit: e.target.checked }));
+$('set-autosync').addEventListener('change', (e) => apiPost('/api/settings', { autoSyncOnExit: e.target.checked }));
+$('set-startup').addEventListener('change', async (e) => {
+  await apiPost('/api/settings', { startWithWindows: e.target.checked });
+  showToast('Startup Updated', e.target.checked ? 'Hydra Cloud will start silently with Windows.' : 'Removed from Windows Startup.', 'info');
+});
+$('set-retention').addEventListener('change', async (e) => {
+  await apiPost('/api/settings', { retentionFull: parseInt(e.target.value, 10) });
+  showToast('Retention Updated', `Keeping up to ${e.target.value} snapshots per game.`, 'info');
+});
+$('btn-save-gdrive').addEventListener('click', async () => {
+  const id = $('set-gdrive-id').value.trim();
+  const secret = $('set-gdrive-secret').value.trim();
+  if (!id || !secret) {
+    showToast('Missing Fields', 'Enter both Client ID and Client Secret.', 'error');
+    return;
+  }
+  const r = await apiPost('/api/settings', { gdriveClientId: id, gdriveClientSecret: secret });
+  if (r.ok) {
+    $('set-gdrive-id').value = '';
+    $('set-gdrive-secret').value = '';
+  } else {
+    showToast('Error', r.error || 'Could not save credentials.', 'error');
+  }
+});
+
+// Add Game Modal
+function openAddModal() {
+  $('modal-add').classList.add('open');
+  $('db-search-input').focus();
+}
+function closeAddModal() { $('modal-add').classList.remove('open'); }
+
+$('btn-open-add').addEventListener('click', openAddModal);
+$('sidebar-add-btn').addEventListener('click', openAddModal);
+$('close-add').addEventListener('click', closeAddModal);
+$('cancel-custom').addEventListener('click', closeAddModal);
+$('modal-add').addEventListener('click', (e) => { if (e.target.id === 'modal-add') closeAddModal(); });
+
+$('btn-browse-folder').addEventListener('click', async () => {
+  if (!window.hydraApp || !window.hydraApp.pickFolder) return;
+  const folder = await window.hydraApp.pickFolder();
+  if (folder) $('custom-game-path').value = folder;
+});
+
+document.querySelectorAll('.tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    const isCustom = btn.dataset.tab === 'custom';
+    $('tab-db').style.display = isCustom ? 'none' : 'block';
+    $('tab-custom').style.display = isCustom ? 'block' : 'none';
+    $('add-modal-footer').style.display = isCustom ? 'flex' : 'none';
+  });
+});
+
+let searchTimer = null;
+$('db-search-input').addEventListener('input', (e) => {
+  clearTimeout(searchTimer);
+  const q = e.target.value.trim();
+  const box = $('db-search-results');
+  if (q.length < 2) {
+    box.innerHTML = `<div style="color:var(--text-dim);font-size:12.5px;padding:12px 4px;">Type at least 2 characters to search...</div>`;
+    return;
+  }
+  searchTimer = setTimeout(async () => {
+    const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`).then((r) => r.json());
+    if (!res.results || res.results.length === 0) {
+      box.innerHTML = `<div style="color:var(--text-dim);font-size:12.5px;padding:12px 4px;">No matches found. Try the <strong>Custom Save Folder</strong> tab!</div>`;
+      return;
+    }
+    box.innerHTML = res.results.map((item) => `
+      <div class="search-result-item" data-title="${escapeHtml(item.title)}">
+        ${item.capsuleUrl ? `<img class="search-thumb" src="${escapeHtml(item.capsuleUrl)}" alt="" onerror="this.style.display='none'">` : ''}
+        <span style="font-weight:600;font-size:13px;color:var(--text-bright);flex:1;">${escapeHtml(item.title)}</span>
+        <span class="badge badge-pending">+ Track</span>
+      </div>
+    `).join('');
+    box.querySelectorAll('.search-result-item').forEach((row) => {
+      row.addEventListener('click', async () => {
+        await apiPost('/api/games/add', { name: row.dataset.title });
+        closeAddModal();
+        $('db-search-input').value = '';
+      });
+    });
+  }, 110);
+});
+
+$('save-custom').addEventListener('click', async () => {
+  const name = $('custom-game-name').value.trim();
+  const folder = $('custom-game-path').value.trim();
+  if (!name || !folder) {
+    showToast('Missing Info', 'Enter both a game title and its save folder path.', 'error');
+    return;
+  }
+  const r = await apiPost('/api/games/add', { name, customPaths: [folder] });
+  if (r.ok) {
+    $('custom-game-name').value = '';
+    $('custom-game-path').value = '';
+    closeAddModal();
+  } else {
+    showToast('Error', r.error || 'Could not add game.', 'error');
+  }
+});
+
+// Live SSE stream
+function connectEvents() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('state', (e) => {
+    try { renderAll(JSON.parse(e.data)); } catch {}
+  });
+  es.addEventListener('toast', (e) => {
+    try {
+      const t = JSON.parse(e.data);
+      showToast(t.title, t.body, t.type);
+    } catch {}
+  });
+  es.onerror = () => {
+    es.close();
+    setTimeout(connectEvents, 2500);
+  };
+}
+
+setInterval(() => { if (currentState) renderAll(currentState); }, 30000);
+fetch('/api/state').then((r) => r.json()).then(renderAll).catch(() => {});
+connectEvents();
