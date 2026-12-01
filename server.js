@@ -120,12 +120,68 @@ let sessionExePaths = [];
 let exitSyncTimer = null;
 let pollInFlight = false;
 
+function findBinary(configuredPath, exeName, wingetPrefix) {
+  if (configuredPath && configuredPath !== 'auto' && fs.existsSync(configuredPath)) {
+    return configuredPath;
+  }
+  // 1. Check WinGet Packages under current user's LOCALAPPDATA
+  const wingetRoot = path.join(LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages');
+  if (fs.existsSync(wingetRoot)) {
+    try {
+      const dirs = fs.readdirSync(wingetRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && d.name.toLowerCase().startsWith(wingetPrefix.toLowerCase()));
+      for (const d of dirs) {
+        const base = path.join(wingetRoot, d.name);
+        const direct = path.join(base, exeName);
+        if (fs.existsSync(direct)) return direct;
+        // Check 1 level deeper (e.g. rclone-v1.76.0-windows-amd64\rclone.exe)
+        for (const sub of fs.readdirSync(base, { withFileTypes: true })) {
+          if (!sub.isDirectory()) continue;
+          const nested = path.join(base, sub.name, exeName);
+          if (fs.existsSync(nested)) return nested;
+        }
+      }
+    } catch {}
+  }
+  // 2. Check PATH
+  const pathDirs = (process.env.PATH || '').split(';').filter(Boolean);
+  for (const pd of pathDirs) {
+    const candidate = path.join(pd, exeName);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return exeName;
+}
+
+function resolveBackupPath(configuredPath) {
+  if (configuredPath && configuredPath !== 'auto' && fs.existsSync(configuredPath)) {
+    return configuredPath;
+  }
+  // Check Ludusavi's config.yaml backup.path first
+  try {
+    const yaml = fs.readFileSync(LUDUSAVI_CONFIG_PATH, 'utf8');
+    const m = yaml.match(/backup:\s*\r?\n\s+path:\s*"?([^\r\n"]+)"?/);
+    if (m && m[1]) return m[1].replace(/\//g, path.sep);
+  } catch {}
+  return path.join(os.homedir(), 'ludusavi-backup');
+}
+
 function loadConfig() {
-  return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  cfg.ludusaviPath = findBinary(cfg.ludusaviPath, 'ludusavi.exe', 'mtkennerly.ludusavi');
+  cfg.rclonePath = findBinary(cfg.rclonePath, 'rclone.exe', 'Rclone.Rclone');
+  cfg.backupPath = resolveBackupPath(cfg.backupPath);
+  return cfg;
 }
 
 function saveConfig() {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', 'utf8');
+  // Persist portable "auto" placeholders if paths match current machine's auto-detected defaults
+  const toSave = { ...config };
+  const autoLud = findBinary('auto', 'ludusavi.exe', 'mtkennerly.ludusavi');
+  const autoRcl = findBinary('auto', 'rclone.exe', 'Rclone.Rclone');
+  if (toSave.ludusaviPath === autoLud) toSave.ludusaviPath = 'auto';
+  if (toSave.rclonePath === autoRcl) toSave.rclonePath = 'auto';
+  if (toSave.backupPath === path.join(os.homedir(), 'ludusavi-backup')) toSave.backupPath = 'auto';
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(toSave, null, 2) + '\n', 'utf8');
 }
 
 function addLog(message, level = 'INFO') {

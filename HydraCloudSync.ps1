@@ -19,11 +19,29 @@ function Write-SyncLog {
     if ($SyncNow -or $Restore) { Write-Host $line }
 }
 
+function Resolve-PortableBinary($configured, $exeName, $wingetPrefix) {
+    if ($configured -and $configured -ne 'auto' -and (Test-Path $configured)) { return $configured }
+    $pkgRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    if (Test-Path $pkgRoot) {
+        $dirs = Get-ChildItem -Path $pkgRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$wingetPrefix*" }
+        foreach ($d in $dirs) {
+            $found = Get-ChildItem -Path $d.FullName -Filter $exeName -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { return $found.FullName }
+        }
+    }
+    $cmd = Get-Command $exeName -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $exeName
+}
+
 function Load-Config {
     if (-not (Test-Path $ConfigPath)) {
         throw "Config file not found: $ConfigPath"
     }
-    return (Get-Content -Path $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+    $c = Get-Content -Path $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $c.ludusaviPath = Resolve-PortableBinary $c.ludusaviPath 'ludusavi.exe' 'mtkennerly.ludusavi'
+    $c.rclonePath = Resolve-PortableBinary $c.rclonePath 'rclone.exe' 'Rclone.Rclone'
+    return $c
 }
 
 function Save-Config {

@@ -1,8 +1,8 @@
 {
   "port": 47821,
-  "ludusaviPath": "C:\\Users\\Administrator\\AppData\\Local\\Microsoft\\WinGet\\Packages\\mtkennerly.ludusavi_Microsoft.Winget.Source_8wekyb3d8bbwe\\ludusavi.exe",
-  "rclonePath": "C:\\Users\\Administrator\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Rclone.Rclone_Microsoft.Winget.Source_8wekyb3d8bbwe\\rclone-v1.76.0-windows-amd64\\rclone.exe",
-  "backupPath": "C:\\Users\\Administrator\\ludusavi-backup",
+  "ludusaviPath": "auto",
+  "rclonePath": "auto",
+  "backupPath": "auto",
   "cloudFolder": "HydraCloudSaves",
   "autoSyncOnExit": true,
   "pollIntervalMs": 4000,
