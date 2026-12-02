@@ -94,23 +94,96 @@ function switchView(view, gameName = null) {
   if (view === 'detail' && selectedGameName) renderDetailView(selectedGameName);
 }
 
+const GOOGLE_G_SVG = `<svg viewBox="0 0 24 24" width="18" height="18"><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/></svg>`;
+
+function renderProfileAndAuth(st) {
+  const auth = st.auth || { signedIn: false, signingIn: false, user: null, quota: null };
+  const card = $('profile-card');
+  const avatar = $('profile-avatar');
+  const nameEl = $('profile-name');
+  const subEl = $('profile-sub');
+  const banner = $('signin-banner');
+
+  card.classList.toggle('signed-out', !auth.signedIn);
+  banner.classList.toggle('visible', !auth.signedIn);
+
+  if (auth.signingIn) {
+    avatar.innerHTML = `<svg class="spin" viewBox="0 0 24 24" fill="none" stroke="#dadada" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`;
+    nameEl.textContent = 'Signing in...';
+    subEl.textContent = 'Check your browser';
+  } else if (auth.signedIn) {
+    const u = auth.user || {};
+    const dotCls = `profile-dot ${st.status || 'idle'}`;
+    if (u.photoLink) {
+      avatar.innerHTML = `<img class="profile-avatar-img" src="${escapeHtml(u.photoLink)}" alt="" referrerpolicy="no-referrer" onerror="this.remove();"><span class="${dotCls}"></span>`;
+    } else {
+      avatar.innerHTML = `${GOOGLE_G_SVG}<span class="${dotCls}"></span>`;
+    }
+    nameEl.textContent = u.displayName || 'Google Drive';
+    subEl.textContent = u.emailAddress || `Drive / ${st.config.cloudFolder}`;
+  } else {
+    avatar.innerHTML = GOOGLE_G_SVG;
+    nameEl.textContent = 'Sign in';
+    subEl.textContent = 'Connect Google Drive';
+  }
+
+  // Update Account modal if open
+  if ($('modal-account').classList.contains('open')) renderAccountModal(st);
+}
+
+function renderAccountModal(st) {
+  const auth = st.auth || {};
+  const u = auth.user || {};
+  const q = auth.quota || null;
+  const pct = q && q.limit > 0 ? Math.min(100, (q.usage / q.limit) * 100) : 0;
+
+  const avatarHtml = u.photoLink
+    ? `<img src="${escapeHtml(u.photoLink)}" referrerpolicy="no-referrer" style="width:52px;height:52px;border-radius:12px;object-fit:cover;border:1px solid var(--border-strong);">`
+    : `<div style="width:52px;height:52px;border-radius:12px;background:#222;display:flex;align-items:center;justify-content:center;border:1px solid var(--border-strong);">${GOOGLE_G_SVG}</div>`;
+
+  const quotaHtml = q && q.limit > 0
+    ? `<div style="margin-top:16px;padding:14px;border-radius:10px;background:#141414;border:1px solid var(--border);">
+        <div style="display:flex;justify-content:space-between;font-size:12px;">
+          <span style="color:var(--text-muted);">Google Drive Storage</span>
+          <strong style="color:var(--text-bright);">${formatBytes(q.usage)} / ${formatBytes(q.limit)}</strong>
+        </div>
+        <div class="quota-bar-track"><div class="quota-bar-fill" style="width:${pct.toFixed(1)}%;"></div></div>
+        <div style="font-size:11.5px;color:var(--text-dim);">Hydra Cloud Saves folder (<code>${escapeHtml(st.config.cloudFolder)}</code>): ${formatBytes(st.totalCloudBytes)}</div>
+      </div>`
+    : `<div style="margin-top:14px;font-size:12.5px;color:var(--text-muted);">Connected to Google Drive folder <strong>${escapeHtml(st.config.cloudFolder)}</strong> (${formatBytes(st.totalCloudBytes)} synced).</div>`;
+
+  $('account-modal-body').innerHTML = `
+    <div style="display:flex;align-items:center;gap:14px;">
+      ${avatarHtml}
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:16px;font-weight:700;color:var(--text-bright);">${escapeHtml(u.displayName || 'Google Account')}</div>
+        <div style="font-size:12.5px;color:var(--text-muted);margin-top:2px;">${escapeHtml(u.emailAddress || 'Connected via Rclone OAuth')}</div>
+      </div>
+      <span class="badge badge-synced">Connected</span>
+    </div>
+    ${quotaHtml}
+    <div style="margin-top:14px;">
+      <button class="btn btn-sm" id="btn-account-open-drive" style="width:100%;">Open ${escapeHtml(st.config.cloudFolder)} in Google Drive</button>
+    </div>
+  `;
+  const openBtn = $('btn-account-open-drive');
+  if (openBtn) openBtn.addEventListener('click', () => apiPost('/api/open-drive', {}));
+}
+
 function renderAll(st) {
   currentState = st;
+  renderProfileAndAuth(st);
 
   // Status indicators
   const dot = $('status-dot');
   dot.className = `dot ${st.status || 'idle'}`;
   $('status-text').textContent = st.statusText || 'Watching Hydra Launcher';
 
-  const pDot = $('profile-dot');
-  pDot.className = `profile-dot ${st.status || 'idle'}`;
-  $('profile-name').textContent = st.username || 'Google Drive';
-  $('profile-sub').textContent = `Drive / ${st.config.cloudFolder}`;
-
-  const syncing = !!(st.syncProgress && st.syncProgress.active);
+  const syncing = !!(st.syncProgress && st.syncProgress.active) || !!(st.auth && st.auth.signingIn);
+  const signedIn = !!(st.auth && st.auth.signedIn);
   $('sync-bar').classList.toggle('active', syncing);
-  $('btn-sync-all').disabled = syncing;
-  $('btn-pull').disabled = syncing;
+  $('btn-sync-all').disabled = syncing || !signedIn;
+  $('btn-pull').disabled = syncing || !signedIn;
   $('sync-all-icon').classList.toggle('spin', syncing);
 
   // Hydra connection card
@@ -393,6 +466,31 @@ $('filter-search').addEventListener('input', (e) => {
   renderGamesGrid();
 });
 
+// Top-left Google Profile / Sign In card
+$('profile-card').addEventListener('click', () => {
+  if (!currentState) return;
+  if (currentState.auth && currentState.auth.signingIn) return;
+  if (currentState.auth && currentState.auth.signedIn) {
+    renderAccountModal(currentState);
+    $('modal-account').classList.add('open');
+  } else {
+    apiPost('/api/auth/signin', {});
+  }
+});
+
+$('btn-banner-signin').addEventListener('click', () => apiPost('/api/auth/signin', {}));
+$('close-account').addEventListener('click', () => $('modal-account').classList.remove('open'));
+$('modal-account').addEventListener('click', (e) => { if (e.target.id === 'modal-account') $('modal-account').classList.remove('open'); });
+$('btn-switch-account').addEventListener('click', () => {
+  $('modal-account').classList.remove('open');
+  apiPost('/api/auth/signin', {});
+});
+$('btn-sign-out').addEventListener('click', async () => {
+  if (!confirm('Sign out of Google Drive?\n\nYour local game saves and backups on this PC will NOT be deleted.')) return;
+  $('modal-account').classList.remove('open');
+  await apiPost('/api/auth/signout', {});
+});
+
 // Global buttons
 $('btn-sync-all').addEventListener('click', () => apiPost('/api/sync', {}));
 $('btn-pull').addEventListener('click', () => apiPost('/api/pull', {}));
@@ -418,7 +516,7 @@ $('btn-save-gdrive').addEventListener('click', async () => {
     showToast('Missing Fields', 'Enter both Client ID and Client Secret.', 'error');
     return;
   }
-  const r = await apiPost('/api/settings', { gdriveClientId: id, gdriveClientSecret: secret });
+  const r = await apiPost('/api/settings', { gdriveClientId: id, gdriveClientSecret: secret, reconnect: true });
   if (r.ok) {
     $('set-gdrive-id').value = '';
     $('set-gdrive-secret').value = '';

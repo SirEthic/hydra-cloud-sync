@@ -1,12 +1,65 @@
 {
   "name": "hydra-cloud-sync",
   "version": "1.0.0",
-  "description": "Hydra-styled Google Drive Cloud Saves desktop app for Hydra Launcher",
+  "description": "Free Google Drive Cloud Saves desktop app for Hydra Launcher (Ludusavi + Rclone)",
+  "author": "SirEthic",
   "main": "electron-main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "build:win": "electron-builder --win --x64"
   },
-  "dependencies": {
-    "electron": "^35.0.0"
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.sirethic.hydracloud",
+    "productName": "Hydra Cloud",
+    "artifactName": "Hydra-Cloud-Setup-${version}.exe",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron-main.js",
+      "preload.js",
+      "server.js",
+      "icon-cache.json",
+      "ui/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor",
+        "to": "bin",
+        "filter": [
+          "ludusavi.exe",
+          "rclone.exe"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Hydra Cloud",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "runAfterFinish": true
+    }
   }
 }

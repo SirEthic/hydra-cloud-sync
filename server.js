@@ -9,16 +9,52 @@ const { spawn, execFile } = require('child_process');
 
 const ROOT_DIR = __dirname;
 const UI_DIR = path.join(ROOT_DIR, 'ui');
-const CONFIG_PATH = path.join(ROOT_DIR, 'config.json');
-const ICON_CACHE_PATH = path.join(ROOT_DIR, 'icon-cache.json');
-const LOG_PATH = path.join(ROOT_DIR, 'sync.log');
 const APPDATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+
+// Writable user-data folder (works cleanly even when installed in read-only Program Files / app.asar)
+const DATA_DIR = path.join(APPDATA, 'HydraCloud');
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
+
+const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const ICON_CACHE_PATH = path.join(DATA_DIR, 'icon-cache.json');
+const LOG_PATH = path.join(DATA_DIR, 'sync.log');
+
 const LUDUSAVI_DIR = path.join(APPDATA, 'ludusavi');
 const LUDUSAVI_CONFIG_PATH = path.join(LUDUSAVI_DIR, 'config.yaml');
 const LUDUSAVI_MANIFEST_PATH = path.join(LUDUSAVI_DIR, 'manifest.yaml');
 const RCLONE_CONFIG_PATH = path.join(APPDATA, 'rclone', 'rclone.conf');
 const STARTUP_LNK = path.join(APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'HydraCloudSync.lnk');
+
+const DEFAULT_CONFIG = {
+  port: 47821,
+  ludusaviPath: 'auto',
+  rclonePath: 'auto',
+  backupPath: 'auto',
+  cloudFolder: 'HydraCloudSaves',
+  autoSyncOnExit: true,
+  pollIntervalMs: 4000,
+  postExitDelaySeconds: 3,
+  emulatorSaveBuckets: [
+    'Hydra - Goldberg UplayEmu Saves',
+    'Hydra - Goldberg SteamEmu Saves',
+    'Hydra - RUNE & CODEX Saves',
+    'Hydra - OnlineFix Saves',
+    'Hydra - EMPRESS & Other Emu Saves'
+  ],
+  trackedGames: [],
+  hiddenGames: [],
+  ignoredProcessNames: [
+    'hydra.exe', 'conhost.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe',
+    'wscript.exe', 'cscript.exe', 'crashpad_handler.exe', 'aria2c.exe',
+    'ludusavi.exe', 'rclone.exe', 'python.exe', 'pythonw.exe', 'node.exe',
+    'msedge.exe', 'explorer.exe', 'werfault.exe', 'setup.exe', 'unins000.exe',
+    'dxsetup.exe', 'vcredist_x64.exe', 'vcredist_x86.exe', 'vc_redist.x64.exe',
+    'vc_redist.x86.exe', 'unitycrashhandler64.exe', 'unitycrashhandler32.exe',
+    'crashreportclient.exe', 'ue4prereqsetup_x64.exe', 'easyanticheat_eos.exe',
+    'battleye.exe', 'hydra cloud.exe', 'electron.exe'
+  ]
+};
 
 const EMULATOR_LABELS = {
   'Hydra - Goldberg UplayEmu Saves': {
@@ -58,45 +94,21 @@ const EMULATOR_LABELS = {
   }
 };
 
-let iconCache = {};
-try {
-  if (fs.existsSync(ICON_CACHE_PATH)) iconCache = JSON.parse(fs.readFileSync(ICON_CACHE_PATH, 'utf8'));
-} catch {}
-const pendingIconFetches = new Set();
-
-function fetchSteamSquareIconAsync(steamId) {
-  const id = String(steamId || '');
-  if (!id || iconCache[id] || pendingIconFetches.has(id)) return;
-  pendingIconFetches.add(id);
-  const req = https.get(`https://api.steamcmd.net/v1/info/${id}`, { timeout: 8000 }, (res) => {
-    let body = '';
-    res.on('data', (c) => { body += c; });
-    res.on('end', () => {
-      pendingIconFetches.delete(id);
-      try {
-        const json = JSON.parse(body);
-        const hash = json && json.data && json.data[id] && json.data[id].common && json.data[id].common.icon;
-        if (hash) {
-          iconCache[id] = `https://cdn.fastly.steamstatic.com/steamcommunity/public/images/apps/${id}/${hash}.jpg`;
-          fs.writeFileSync(ICON_CACHE_PATH, JSON.stringify(iconCache, null, 2) + '\n', 'utf8');
-          broadcastState();
-        }
-      } catch {}
-    });
-  });
-  req.on('error', () => pendingIconFetches.delete(id));
-  req.on('timeout', () => { req.destroy(); pendingIconFetches.delete(id); });
-}
-
-let config = loadConfig();
-const PORT = config.port || 47821;
-
 let hooks = {
+  isPackaged: false,
+  resourcesPath: null,
+  getStartupEnabled: null,
+  setStartupEnabled: null,
   onStateChange: null,
   onToast: null,
   onOpenUi: null,
   onShutdown: null
 };
+
+let config = null;
+let PORT = 47821;
+let iconCache = {};
+const pendingIconFetches = new Set();
 
 const state = {
   status: 'idle', // idle | playing | syncing | error
@@ -106,7 +118,14 @@ const state = {
   syncProgress: { active: false, label: '', target: null, startedAt: null },
   lastSyncAt: null,
   logs: [],
-  manifestCount: 0
+  manifestCount: 0,
+  auth: {
+    signedIn: false,
+    signingIn: false,
+    remoteId: null,
+    user: null,
+    quota: null
+  }
 };
 
 let manifestTitles = [];
@@ -121,10 +140,21 @@ let exitSyncTimer = null;
 let pollInFlight = false;
 
 function findBinary(configuredPath, exeName, wingetPrefix) {
+  // 1. Bundled inside packaged Electron installer (resources/bin/)
+  if (hooks.resourcesPath) {
+    const bundled = path.join(hooks.resourcesPath, 'bin', exeName);
+    if (fs.existsSync(bundled)) return bundled;
+  }
+  // 2. Local vendor folder (dev/build workspace)
+  const vendorBin = path.join(ROOT_DIR, 'vendor', exeName);
+  if (fs.existsSync(vendorBin)) return vendorBin;
+
+  // 3. Explicit configured path
   if (configuredPath && configuredPath !== 'auto' && fs.existsSync(configuredPath)) {
     return configuredPath;
   }
-  // 1. Check WinGet Packages under current user's LOCALAPPDATA
+
+  // 4. WinGet Packages under current user's LOCALAPPDATA
   const wingetRoot = path.join(LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages');
   if (fs.existsSync(wingetRoot)) {
     try {
@@ -134,7 +164,6 @@ function findBinary(configuredPath, exeName, wingetPrefix) {
         const base = path.join(wingetRoot, d.name);
         const direct = path.join(base, exeName);
         if (fs.existsSync(direct)) return direct;
-        // Check 1 level deeper (e.g. rclone-v1.76.0-windows-amd64\rclone.exe)
         for (const sub of fs.readdirSync(base, { withFileTypes: true })) {
           if (!sub.isDirectory()) continue;
           const nested = path.join(base, sub.name, exeName);
@@ -143,7 +172,8 @@ function findBinary(configuredPath, exeName, wingetPrefix) {
       }
     } catch {}
   }
-  // 2. Check PATH
+
+  // 5. System PATH
   const pathDirs = (process.env.PATH || '').split(';').filter(Boolean);
   for (const pd of pathDirs) {
     const candidate = path.join(pd, exeName);
@@ -156,7 +186,6 @@ function resolveBackupPath(configuredPath) {
   if (configuredPath && configuredPath !== 'auto' && fs.existsSync(configuredPath)) {
     return configuredPath;
   }
-  // Check Ludusavi's config.yaml backup.path first
   try {
     const yaml = fs.readFileSync(LUDUSAVI_CONFIG_PATH, 'utf8');
     const m = yaml.match(/backup:\s*\r?\n\s+path:\s*"?([^\r\n"]+)"?/);
@@ -165,8 +194,35 @@ function resolveBackupPath(configuredPath) {
   return path.join(os.homedir(), 'ludusavi-backup');
 }
 
+function initUserDataFiles() {
+  if (!fs.existsSync(CONFIG_PATH)) {
+    const devCfgPath = path.join(ROOT_DIR, 'config.json');
+    if (!hooks.isPackaged && fs.existsSync(devCfgPath)) {
+      try {
+        fs.copyFileSync(devCfgPath, CONFIG_PATH);
+      } catch {
+        fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n', 'utf8');
+      }
+    } else {
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n', 'utf8');
+    }
+  }
+
+  if (!fs.existsSync(ICON_CACHE_PATH)) {
+    const seedIcons = path.join(ROOT_DIR, 'icon-cache.json');
+    if (fs.existsSync(seedIcons)) {
+      try { fs.copyFileSync(seedIcons, ICON_CACHE_PATH); } catch {}
+    }
+  }
+  try {
+    if (fs.existsSync(ICON_CACHE_PATH)) iconCache = JSON.parse(fs.readFileSync(ICON_CACHE_PATH, 'utf8'));
+  } catch { iconCache = {}; }
+}
+
 function loadConfig() {
-  const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  let raw = {};
+  try { raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch {}
+  const cfg = { ...DEFAULT_CONFIG, ...raw };
   cfg.ludusaviPath = findBinary(cfg.ludusaviPath, 'ludusavi.exe', 'mtkennerly.ludusavi');
   cfg.rclonePath = findBinary(cfg.rclonePath, 'rclone.exe', 'Rclone.Rclone');
   cfg.backupPath = resolveBackupPath(cfg.backupPath);
@@ -174,7 +230,6 @@ function loadConfig() {
 }
 
 function saveConfig() {
-  // Persist portable "auto" placeholders if paths match current machine's auto-detected defaults
   const toSave = { ...config };
   const autoLud = findBinary('auto', 'ludusavi.exe', 'mtkennerly.ludusavi');
   const autoRcl = findBinary('auto', 'rclone.exe', 'Rclone.Rclone');
@@ -226,18 +281,25 @@ function getEnvWithRclone() {
   };
 }
 
-function runCommand(exe, args, timeoutMs = 600000) {
+function runCommand(exe, args, timeoutMs = 600000, stdinText = null) {
   return new Promise((resolve) => {
     const child = spawn(exe, args, {
       env: getEnvWithRclone(),
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: [stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe']
     });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
     }, timeoutMs);
+
+    if (stdinText !== null && child.stdin) {
+      try {
+        child.stdin.write(stdinText);
+        child.stdin.end();
+      } catch {}
+    }
 
     child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
     child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
@@ -252,6 +314,370 @@ function runCommand(exe, args, timeoutMs = 600000) {
   });
 }
 
+// --- Google Account & Ludusavi Configuration ---
+function readActiveRemoteId() {
+  try {
+    const yaml = fs.readFileSync(LUDUSAVI_CONFIG_PATH, 'utf8');
+    const m = yaml.match(/GoogleDrive:\s*\r?\n\s+id:\s*(\S+)/);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function readRcloneAccessToken(remoteId) {
+  if (!remoteId || !fs.existsSync(RCLONE_CONFIG_PATH)) return null;
+  try {
+    const conf = fs.readFileSync(RCLONE_CONFIG_PATH, 'utf8');
+    const escaped = remoteId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const secRe = new RegExp(`\\[${escaped}\\]([\\s\\S]*?)(?=\\r?\\n\\[|$)`);
+    const secMatch = conf.match(secRe);
+    if (!secMatch) return null;
+    const tokMatch = secMatch[1].match(/"access_token"\s*:\s*"([^"]+)"/);
+    return tokMatch ? tokMatch[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function fetchGoogleAbout(accessToken) {
+  return new Promise((resolve) => {
+    if (!accessToken) return resolve(null);
+    const url = 'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,photoLink),storageQuota(limit,usage)';
+    const req = https.get(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeout: 8000
+    }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) return resolve(null);
+        try { resolve(JSON.parse(body)); } catch { resolve(null); }
+      });
+    });
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+  });
+}
+
+function ensureLudusaviConfigured(remoteId) {
+  fs.mkdirSync(LUDUSAVI_DIR, { recursive: true });
+  const backupSlash = (config.backupPath || path.join(os.homedir(), 'ludusavi-backup')).replace(/\\/g, '/');
+  const rcloneSlash = (config.rclonePath || '').replace(/\\/g, '/');
+  const cloudFolder = config.cloudFolder || 'HydraCloudSaves';
+
+  // Preserve existing retention & user customGames if config.yaml already exists
+  let retentionFull = 3;
+  let existingCustomGamesBlock = null;
+  try {
+    const existing = fs.readFileSync(LUDUSAVI_CONFIG_PATH, 'utf8');
+    const mRet = existing.match(/retention:\s*\r?\n\s+full:\s*(\d+)/);
+    if (mRet) retentionFull = parseInt(mRet[1], 10) || 3;
+    const mCustom = existing.match(/^customGames:\r?\n([\s\S]*)$/m);
+    if (mCustom && mCustom[1].includes('Hydra - Goldberg UplayEmu Saves')) {
+      existingCustomGamesBlock = 'customGames:\n' + mCustom[1].trimEnd();
+    }
+  } catch {}
+
+  const defaultCustomGames = [
+    'customGames:',
+    '  - name: "Hydra - Goldberg UplayEmu Saves"',
+    '    files:',
+    '      - "<winAppData>/Goldberg UplayEmu Saves"',
+    '    registry: []',
+    '  - name: "Hydra - Goldberg SteamEmu Saves"',
+    '    files:',
+    '      - "<winAppData>/Goldberg SteamEmu Saves"',
+    '      - "<winAppData>/GSE Saves"',
+    '    registry: []',
+    '  - name: "Hydra - RUNE & CODEX Saves"',
+    '    files:',
+    '      - "<winPublic>/Documents/Steam/RUNE"',
+    '      - "<winPublic>/Documents/Steam/CODEX"',
+    '      - "<winAppData>/Steam/CODEX"',
+    '    registry: []',
+    '  - name: "Hydra - OnlineFix Saves"',
+    '    files:',
+    '      - "<winPublic>/Documents/OnlineFix"',
+    '    registry: []',
+    '  - name: "Hydra - EMPRESS & Other Emu Saves"',
+    '    files:',
+    '      - "<winPublic>/Documents/EMPRESS"',
+    '      - "<winAppData>/EMPRESS"',
+    '      - "<winProgramData>/RLD!"',
+    '      - "<winPublic>/Documents/uPlay"',
+    '      - "<winAppData>/uplay_emu"',
+    '    registry: []'
+  ].join('\n');
+
+  const remoteBlock = remoteId
+    ? `  remote:\n    GoogleDrive:\n      id: ${remoteId}`
+    : '  remote: ~';
+
+  const yaml = [
+    '---',
+    'runtime:',
+    '  threads: ~',
+    '  networkSecurity: safe',
+    'release:',
+    '  check: true',
+    'manifest:',
+    '  enable: true',
+    'language: en-US',
+    'theme: dark',
+    'roots: []',
+    'redirects: []',
+    'backup:',
+    `  path: "${backupSlash}"`,
+    '  ignoredGames: []',
+    '  filter:',
+    '    excludeStoreScreenshots: false',
+    '    cloud:',
+    '      exclude: false',
+    '      epic: false',
+    '      gog: false',
+    '      origin: false',
+    '      steam: false',
+    '      uplay: false',
+    '    ignoredPaths: []',
+    '    ignoredRegistry: []',
+    '  toggledPaths: {}',
+    '  toggledRegistry: {}',
+    '  sort:',
+    '    key: status',
+    '    reversed: false',
+    '  retention:',
+    `    full: ${retentionFull}`,
+    '    differential: 0',
+    '  format:',
+    '    chosen: zip',
+    '    zip:',
+    '      compression: deflate',
+    '    compression:',
+    '      deflate:',
+    '        level: 6',
+    '      bzip2:',
+    '        level: 6',
+    '      zstd:',
+    '        level: 10',
+    '  onlyConstructive: false',
+    'restore:',
+    `  path: "${backupSlash}"`,
+    '  ignoredGames: []',
+    '  toggledPaths: {}',
+    '  toggledRegistry: {}',
+    '  sort:',
+    '    key: status',
+    '    reversed: false',
+    '  reverseRedirects: false',
+    'scan:',
+    '  showDeselectedGames: true',
+    '  showUnchangedGames: true',
+    '  showUnscannedGames: true',
+    'cloud:',
+    remoteBlock,
+    `  path: ${cloudFolder}`,
+    `  synchronize: ${remoteId ? 'true' : 'false'}`,
+    'apps:',
+    '  rclone:',
+    `    path: "${rcloneSlash}"`,
+    '    arguments: "--fast-list --ignore-checksum"',
+    existingCustomGamesBlock || defaultCustomGames,
+    ''
+  ].join('\n');
+
+  fs.writeFileSync(LUDUSAVI_CONFIG_PATH, yaml, 'utf8');
+}
+
+async function refreshGoogleAccountAsync() {
+  const remoteId = readActiveRemoteId();
+  if (!remoteId) {
+    state.auth = { signedIn: false, signingIn: false, remoteId: null, user: null, quota: null };
+    if (state.status === 'idle') state.statusText = 'Sign in with Google to enable cloud sync';
+    broadcastState();
+    return;
+  }
+
+  state.auth.signedIn = true;
+  state.auth.remoteId = remoteId;
+  if (state.status === 'idle' && state.statusText.startsWith('Sign in')) {
+    state.statusText = 'Watching Hydra Launcher';
+  }
+  broadcastState();
+
+  // Trigger rclone about to keep OAuth access_token fresh and read quota
+  const aboutRes = await runCommand(config.rclonePath, ['about', `${remoteId}:`, '--json'], 20000);
+  let fallbackQuota = null;
+  if (aboutRes.code === 0 && aboutRes.stdout) {
+    try {
+      const q = JSON.parse(aboutRes.stdout);
+      if (q && q.total) fallbackQuota = { usage: Number(q.used || 0), limit: Number(q.total || 0) };
+    } catch {}
+  }
+
+  const token = readRcloneAccessToken(remoteId);
+  const gAbout = await fetchGoogleAbout(token);
+  if (gAbout && gAbout.user) {
+    state.auth.user = {
+      displayName: gAbout.user.displayName || 'Google Account',
+      emailAddress: gAbout.user.emailAddress || '',
+      photoLink: gAbout.user.photoLink || null
+    };
+  }
+  if (gAbout && gAbout.storageQuota) {
+    state.auth.quota = {
+      usage: Number(gAbout.storageQuota.usage || 0),
+      limit: Number(gAbout.storageQuota.limit || 0)
+    };
+  } else if (fallbackQuota) {
+    state.auth.quota = fallbackQuota;
+  }
+  broadcastState();
+}
+
+async function performGoogleSignIn() {
+  if (state.auth.signingIn) return { ok: false, error: 'Sign-in is already in progress.' };
+  state.auth.signingIn = true;
+  state.status = 'syncing';
+  state.statusText = 'Waiting for Google Sign-In in your browser...';
+  broadcastState();
+
+  addLog('Opening browser for Google Drive sign-in...');
+  // Ensure apps.rclone.path is known before calling ludusavi cloud set
+  if (!fs.existsSync(LUDUSAVI_CONFIG_PATH)) ensureLudusaviConfigured(null);
+
+  const res = await runCommand(config.ludusaviPath, ['--no-manifest-update', 'cloud', 'set', 'google-drive'], 240000);
+  state.auth.signingIn = false;
+
+  if (res.code !== 0) {
+    state.status = 'idle';
+    state.statusText = state.auth.signedIn ? 'Watching Hydra Launcher' : 'Sign in with Google to enable cloud sync';
+    const errMsg = (res.stderr || res.stdout || 'Google sign-in was cancelled or failed.').slice(0, 220);
+    addLog(`Google sign-in did not complete: ${errMsg}`, 'ERROR');
+    sendToast('Sign-In Cancelled', errMsg, 'error');
+    broadcastState();
+    return { ok: false, error: errMsg };
+  }
+
+  const remoteId = readActiveRemoteId();
+  if (!remoteId) {
+    state.status = 'error';
+    state.statusText = 'Could not read Google Drive remote after sign-in';
+    broadcastState();
+    return { ok: false, error: 'Google Drive remote not found in config.' };
+  }
+
+  ensureLudusaviConfigured(remoteId);
+  addLog(`Connected Google Drive (remote: ${remoteId}).`, 'SUCCESS');
+
+  // Ensure PCGamingWiki save manifest is downloaded on fresh installs
+  if (!fs.existsSync(LUDUSAVI_MANIFEST_PATH)) {
+    state.statusText = 'Downloading game save database (53,000+ games)...';
+    broadcastState();
+    await runCommand(config.ludusaviPath, ['manifest', 'update'], 90000);
+    loadManifestIndexAsync();
+  }
+
+  await refreshGoogleAccountAsync();
+
+  // Pull any existing backups from this Google account's HydraCloudSaves folder (for multi-PC users)
+  state.statusText = 'Checking Google Drive for existing cloud saves...';
+  broadcastState();
+  const pullRes = await runCommand(config.ludusaviPath, ['--no-manifest-update', 'cloud', 'download', '--force'], 180000);
+  if (pullRes.code === 0) {
+    addLog('Checked & synced existing saves from Google Drive.', 'SUCCESS');
+  }
+
+  state.status = 'idle';
+  state.statusText = 'Watching Hydra Launcher';
+  const name = (state.auth.user && state.auth.user.displayName) || 'Google Drive';
+  sendToast('Signed In', `Connected to ${name}. Your Hydra saves will sync to My Drive / ${config.cloudFolder}.`, 'success');
+  broadcastState();
+  return { ok: true };
+}
+
+async function performGoogleSignOut() {
+  const remoteId = readActiveRemoteId();
+  await runCommand(config.ludusaviPath, ['--no-manifest-update', 'cloud', 'set', 'none'], 20000);
+  if (remoteId) {
+    await runCommand(config.rclonePath, ['config', 'delete', remoteId], 15000);
+  }
+  ensureLudusaviConfigured(null);
+  state.auth = { signedIn: false, signingIn: false, remoteId: null, user: null, quota: null };
+  state.status = 'idle';
+  state.statusText = 'Sign in with Google to enable cloud sync';
+  addLog('Signed out of Google Drive.');
+  sendToast('Signed Out', 'Disconnected Google Drive. Local saves and backups were kept safe.', 'info');
+  broadcastState();
+  return { ok: true };
+}
+
+async function performReconnectOAuth() {
+  const remoteId = readActiveRemoteId();
+  if (!remoteId) return performGoogleSignIn();
+  state.auth.signingIn = true;
+  state.status = 'syncing';
+  state.statusText = 'Re-authorizing Google Drive in your browser...';
+  broadcastState();
+
+  const res = await runCommand(config.rclonePath, ['config', 'reconnect', `${remoteId}:`], 240000, 'y\ny\nn\n');
+  state.auth.signingIn = false;
+  state.status = 'idle';
+  state.statusText = 'Watching Hydra Launcher';
+  if (res.code === 0) {
+    await refreshGoogleAccountAsync();
+    addLog('Re-authorized Google Drive with personal OAuth credentials.', 'SUCCESS');
+    sendToast('Google Drive Connected', 'Personal fast API credentials are now active!', 'success');
+    broadcastState();
+    return { ok: true };
+  }
+  const msg = (res.stderr || res.stdout || 'Re-authorization failed.').slice(0, 220);
+  addLog(`Reconnect failed: ${msg}`, 'ERROR');
+  sendToast('Reconnect Failed', msg, 'error');
+  broadcastState();
+  return { ok: false, error: msg };
+}
+
+// --- Steam Square Icons ---
+function fetchSteamSquareIconAsync(steamId) {
+  const id = String(steamId || '');
+  if (!id || iconCache[id] || pendingIconFetches.has(id)) return;
+  pendingIconFetches.add(id);
+  const req = https.get(`https://api.steamcmd.net/v1/info/${id}`, { timeout: 8000 }, (res) => {
+    let body = '';
+    res.on('data', (c) => { body += c; });
+    res.on('end', () => {
+      pendingIconFetches.delete(id);
+      try {
+        const json = JSON.parse(body);
+        const hash = json && json.data && json.data[id] && json.data[id].common && json.data[id].common.icon;
+        if (hash) {
+          iconCache[id] = `https://cdn.fastly.steamstatic.com/steamcommunity/public/images/apps/${id}/${hash}.jpg`;
+          fs.writeFileSync(ICON_CACHE_PATH, JSON.stringify(iconCache, null, 2) + '\n', 'utf8');
+          broadcastState();
+        }
+      } catch {}
+    });
+  });
+  req.on('error', () => pendingIconFetches.delete(id));
+  req.on('timeout', () => { req.destroy(); pendingIconFetches.delete(id); });
+}
+
+function getSteamArt(steamId, fetchIcon = false) {
+  if (!steamId) return { steamId: null, iconUrl: null, coverUrl: null, heroUrl: null, capsuleUrl: null };
+  const id = String(steamId);
+  const base = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${id}`;
+  if (fetchIcon && !iconCache[id]) fetchSteamSquareIconAsync(id);
+  return {
+    steamId: id,
+    iconUrl: iconCache[id] || null,
+    coverUrl: `${base}/header.jpg`,
+    heroUrl: `${base}/library_hero.jpg`,
+    capsuleUrl: `${base}/capsule_231x87.jpg`
+  };
+}
+
+// --- Backup Inspection ---
 function parseMappingYaml(filePath, gameDir) {
   if (!fs.existsSync(filePath)) return { canonicalName: null, snapshots: [], files: [], totalSize: 0 };
   const text = fs.readFileSync(filePath, 'utf8');
@@ -341,25 +767,25 @@ function readLudusaviSettings() {
 
 function hasCustomGdriveClientId() {
   try {
+    const remoteId = readActiveRemoteId();
     const conf = fs.readFileSync(RCLONE_CONFIG_PATH, 'utf8');
+    if (remoteId) {
+      const escaped = remoteId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = conf.match(new RegExp(`\\[${escaped}\\]([\\s\\S]*?)(?=\\r?\\n\\[|$)`));
+      return !!(m && /^\s*client_id\s*=\s*\S+/m.test(m[1]));
+    }
     return /^\s*client_id\s*=\s*\S+/m.test(conf);
   } catch {
     return false;
   }
 }
 
-function getSteamArt(steamId, fetchIcon = false) {
-  if (!steamId) return { steamId: null, iconUrl: null, coverUrl: null, heroUrl: null, capsuleUrl: null };
-  const id = String(steamId);
-  const base = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${id}`;
-  if (fetchIcon && !iconCache[id]) fetchSteamSquareIconAsync(id);
-  return {
-    steamId: id,
-    iconUrl: iconCache[id] || null,
-    coverUrl: `${base}/header.jpg`,
-    heroUrl: `${base}/library_hero.jpg`,
-    capsuleUrl: `${base}/capsule_231x87.jpg`
-  };
+function getStartupEnabled() {
+  if (hooks.getStartupEnabled) {
+    const v = hooks.getStartupEnabled();
+    if (typeof v === 'boolean') return v;
+  }
+  return fs.existsSync(STARTUP_LNK);
 }
 
 function getGamesData() {
@@ -368,7 +794,6 @@ function getGamesData() {
   const trackedSet = new Set(config.trackedGames || []);
   const hiddenSet = new Set(config.hiddenGames || []);
 
-  // Map canonical game name -> parsed backup info (handles Windows ':' -> '_' folder sanitization)
   const backupByCanonical = new Map();
   if (fs.existsSync(backupRoot)) {
     try {
@@ -383,7 +808,6 @@ function getGamesData() {
   }
 
   const names = new Set([...trackedSet, ...emuSet, ...backupByCanonical.keys()]);
-
   const games = [];
   let newestBackup = null;
   let totalCloudBytes = 0;
@@ -450,12 +874,13 @@ function buildFullState() {
     protectedCount: games.filter((g) => g.hasBackup).length,
     manifestCount: state.manifestCount,
     username: os.userInfo().username || 'Player',
+    auth: state.auth,
     config: {
       cloudFolder: lud.cloudPath,
       autoSyncOnExit: config.autoSyncOnExit !== false,
       postExitDelaySeconds: config.postExitDelaySeconds || 3,
       retentionFull: lud.retentionFull,
-      startWithWindows: fs.existsSync(STARTUP_LNK),
+      startWithWindows: getStartupEnabled(),
       hasCustomClientId: hasCustomGdriveClientId(),
       backupPath: config.backupPath
     },
@@ -464,7 +889,7 @@ function buildFullState() {
   };
 }
 
-// Index top-level titles AND Steam AppIDs from Ludusavi manifest.yaml in one single fast pass
+// --- Manifest Index & Accurate Game Detection ---
 function loadManifestIndexAsync() {
   if (!fs.existsSync(LUDUSAVI_MANIFEST_PATH)) return;
   fs.readFile(LUDUSAVI_MANIFEST_PATH, 'utf8', (err, data) => {
@@ -513,7 +938,7 @@ function loadManifestIndexAsync() {
 
     manifestTitles = titles;
     state.manifestCount = titles.length;
-    addLog(`Indexed ${titles.length.toLocaleString()} games & Steam cover art from Ludusavi manifest.`);
+    addLog(`Indexed ${titles.length.toLocaleString()} games & Steam cover art.`);
     broadcastState();
   });
 }
@@ -550,7 +975,6 @@ function detectSteamAppIdFromExe(exePath) {
   }
 
   for (const d of dirs) {
-    // Direct steam_appid.txt (in root or steam_settings)
     for (const rel of ['steam_appid.txt', path.join('steam_settings', 'steam_appid.txt')]) {
       const f = path.join(d, rel);
       try {
@@ -560,8 +984,6 @@ function detectSteamAppIdFromExe(exePath) {
         }
       } catch {}
     }
-
-    // Emulator config INI files (CODEX, RUNE, Goldberg, TENOKE, FLT, OnlineFix, etc.)
     const iniNames = ['steam_emu.ini', 'codex.ini', 'rune.ini', 'tenoke.ini', 'flt.ini', 'OnlineFix.ini', 'steam_api.ini', 'steam_api64.ini', 'valve.ini'];
     for (const ini of iniNames) {
       const f = path.join(d, ini);
@@ -596,7 +1018,6 @@ function findManifestCandidates(rawQuery, limit = 8) {
     else if (q.length >= 4 && wordRe.test(t)) wordContains.push(t);
   }
 
-  // Prefer shorter/cleaner canonical titles within each bucket
   const byLen = (a, b) => a.length - b.length;
   colonPrefix.sort(byLen);
   wordPrefix.sort(byLen);
@@ -605,7 +1026,6 @@ function findManifestCandidates(rawQuery, limit = 8) {
 }
 
 async function resolveLudusaviTitle(candidates, exePaths = []) {
-  // Stage 1: Exact Steam AppID from game folder (steam_appid.txt / steam_emu.ini / codex.ini / rune.ini)
   for (const exe of (exePaths || [])) {
     const appId = detectSteamAppIdFromExe(exe);
     if (appId) {
@@ -617,15 +1037,11 @@ async function resolveLudusaviTitle(candidates, exePaths = []) {
       const r = await runCommand(config.ludusaviPath, ['--no-manifest-update', 'find', '--backup', '--steam-id', appId], 15000);
       if (r.code === 0 && r.stdout) {
         const first = r.stdout.split(/\r?\n/).find((l) => l.trim());
-        if (first) {
-          addLog(`Identified Steam AppID ${appId} via Ludusavi -> "${first.trim()}"`);
-          return first.trim();
-        }
+        if (first) return first.trim();
       }
     }
   }
 
-  // Stage 2: Build high-confidence title pool (exact / colon-prefix / word-prefix / normalized)
   const clean = [...new Set((candidates || []).map((s) => (s || '').trim()).filter((s) => s.length >= 2))];
   const pool = [];
   const addPool = (t) => { if (t && !pool.includes(t)) pool.push(t); };
@@ -644,7 +1060,6 @@ async function resolveLudusaviTitle(candidates, exePaths = []) {
 
   if (pool.length === 0) return null;
 
-  // Stage 3: Verify which candidate(s) ACTUALLY have save files on disk (prevents false matches like "Servo")
   const checkList = pool.slice(0, 12);
   const preview = await runCommand(
     config.ludusaviPath,
@@ -656,7 +1071,6 @@ async function resolveLudusaviTitle(candidates, exePaths = []) {
       const data = JSON.parse(preview.stdout);
       const foundGames = data && data.games ? Object.keys(data.games) : [];
       if (foundGames.length > 0) {
-        // Pick the highest-ranked candidate in our pool that actually has saves on disk
         for (const p of checkList) {
           if (foundGames.includes(p)) return p;
         }
@@ -665,12 +1079,15 @@ async function resolveLudusaviTitle(candidates, exePaths = []) {
     } catch {}
   }
 
-  // Fallback only if an exact/colon-prefix match existed (never random fuzzy edit-distance!)
-  const strongMatch = findManifestCandidates(clean[0], 1)[0];
-  return strongMatch || null;
+  return findManifestCandidates(clean[0], 1)[0] || null;
 }
 
+// --- Sync, Pull, Restore ---
 async function performSync({ singleGame = null, candidates = null, exePaths = null, reason = 'Manual sync' } = {}) {
+  if (!state.auth.signedIn) {
+    sendToast('Sign In Required', 'Click "Sign in with Google" at the top-left first to sync to Google Drive.', 'info');
+    return { ok: false, error: 'Not signed in to Google Drive.' };
+  }
   if (state.syncProgress.active) return { ok: false, error: 'A sync is already running.' };
 
   state.status = 'syncing';
@@ -692,9 +1109,7 @@ async function performSync({ singleGame = null, candidates = null, exePaths = nu
       if (matchedTitle) {
         addLog(`Matched exited Hydra game to "${matchedTitle}"`);
         targets.add(matchedTitle);
-        if (!config.trackedGames.includes(matchedTitle)) {
-          config.trackedGames.push(matchedTitle);
-        }
+        if (!config.trackedGames.includes(matchedTitle)) config.trackedGames.push(matchedTitle);
         if (Array.isArray(config.hiddenGames) && config.hiddenGames.includes(matchedTitle)) {
           config.hiddenGames = config.hiddenGames.filter((g) => g !== matchedTitle);
         }
@@ -759,6 +1174,10 @@ async function performSync({ singleGame = null, candidates = null, exePaths = nu
 }
 
 async function performPullFromDrive() {
+  if (!state.auth.signedIn) {
+    sendToast('Sign In Required', 'Sign in with Google first to pull saves from Google Drive.', 'info');
+    return { ok: false, error: 'Not signed in.' };
+  }
   if (state.syncProgress.active) return { ok: false, error: 'A sync is already running.' };
   state.status = 'syncing';
   state.syncProgress = { active: true, label: 'Pulling latest saves from Google Drive...', target: 'pull', startedAt: new Date().toISOString() };
@@ -825,12 +1244,14 @@ async function performRestore(gameName, backupId) {
 
 function updateLudusaviRetention(retentionFull) {
   const n = Math.max(1, Math.min(20, parseInt(retentionFull, 10) || 3));
+  if (!fs.existsSync(LUDUSAVI_CONFIG_PATH)) ensureLudusaviConfigured(readActiveRemoteId());
   let yaml = fs.readFileSync(LUDUSAVI_CONFIG_PATH, 'utf8');
   yaml = yaml.replace(/(retention:\s*\r?\n\s+full:\s*)\d+/, `$1${n}`);
   fs.writeFileSync(LUDUSAVI_CONFIG_PATH, yaml, 'utf8');
 }
 
 function appendCustomGameToLudusavi(name, paths) {
+  if (!fs.existsSync(LUDUSAVI_CONFIG_PATH)) ensureLudusaviConfigured(readActiveRemoteId());
   let yaml = fs.readFileSync(LUDUSAVI_CONFIG_PATH, 'utf8');
   const normPaths = paths.map((p) => p.replace(/\\/g, '/').trim()).filter(Boolean);
   if (normPaths.length === 0) return;
@@ -851,6 +1272,10 @@ function appendCustomGameToLudusavi(name, paths) {
 }
 
 function setWindowsStartup(enable) {
+  if (hooks.setStartupEnabled) {
+    const handled = hooks.setStartupEnabled(!!enable);
+    if (handled === true) return Promise.resolve(true);
+  }
   return new Promise((resolve) => {
     const vbsPath = path.join(ROOT_DIR, 'Hydra Cloud Sync.vbs');
     const icoPath = path.join(ROOT_DIR, 'assets', 'icon.ico');
@@ -864,12 +1289,16 @@ function setWindowsStartup(enable) {
 }
 
 function updateRcloneClientId(clientId, clientSecret) {
-  if (!fs.existsSync(RCLONE_CONFIG_PATH)) throw new Error('rclone.conf not found');
+  if (!fs.existsSync(RCLONE_CONFIG_PATH)) throw new Error('Sign in with Google first before adding custom OAuth credentials.');
   let conf = fs.readFileSync(RCLONE_CONFIG_PATH, 'utf8');
+  const remoteId = readActiveRemoteId();
   const setKey = (text, key, val) => {
     const re = new RegExp(`^${key}\\s*=.*$`, 'm');
     if (re.test(text)) return text.replace(re, `${key} = ${val}`);
-    return text.replace(/(\[ludusavi[^\]]*\][^\r\n]*\r?\n)/, `$1${key} = ${val}\n`);
+    const headerRe = remoteId
+      ? new RegExp(`(\\[${remoteId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\][^\\r\\n]*\\r?\\n)`)
+      : /(\[ludusavi[^\]]*\][^\r\n]*\r?\n)/;
+    return text.replace(headerRe, `$1${key} = ${val}\n`);
   };
   conf = setKey(conf, 'client_id', clientId.trim());
   conf = setKey(conf, 'client_secret', clientSecret.trim());
@@ -890,6 +1319,7 @@ function openHydraLauncher() {
   return false;
 }
 
+// --- Hydra Launcher Process Watcher ---
 function extractCandidates(exePath, winTitle) {
   const cands = [];
   if (winTitle && winTitle.trim().length >= 2) {
@@ -1002,7 +1432,7 @@ function pollHydraProcesses() {
       if (exitedAny && activePids.size === 0) {
         const lastDisplay = state.activeGame ? state.activeGame.displayName : 'Game';
         state.activeGame = null;
-        if (config.autoSyncOnExit !== false) {
+        if (config.autoSyncOnExit !== false && state.auth.signedIn) {
           const delayMs = (config.postExitDelaySeconds || 3) * 1000;
           state.status = 'syncing';
           state.statusText = `${lastDisplay} closed — syncing in ${config.postExitDelaySeconds || 3}s...`;
@@ -1019,7 +1449,7 @@ function pollHydraProcesses() {
           sessionCandidates = [];
           sessionExePaths = [];
           state.status = 'idle';
-          state.statusText = 'Watching Hydra Launcher';
+          state.statusText = state.auth.signedIn ? 'Watching Hydra Launcher' : 'Sign in with Google to enable cloud sync';
           broadcastState();
         }
       }
@@ -1027,6 +1457,7 @@ function pollHydraProcesses() {
   });
 }
 
+// --- HTTP API ---
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -1067,6 +1498,21 @@ function createHttpServer() {
       return;
     }
 
+    if (pathname === '/api/auth/signin' && req.method === 'POST') {
+      performGoogleSignIn();
+      return sendJson(res, { ok: true, started: true });
+    }
+
+    if (pathname === '/api/auth/signout' && req.method === 'POST') {
+      const r = await performGoogleSignOut();
+      return sendJson(res, r);
+    }
+
+    if (pathname === '/api/auth/reconnect' && req.method === 'POST') {
+      performReconnectOAuth();
+      return sendJson(res, { ok: true, started: true });
+    }
+
     if (pathname === '/api/search' && req.method === 'GET') {
       const q = parsedUrl.searchParams.get('q') || '';
       return sendJson(res, { results: searchManifest(q, 18) });
@@ -1098,12 +1544,8 @@ function createHttpServer() {
         appendCustomGameToLudusavi(name, customPaths);
         addLog(`Added custom save game "${name}" (${customPaths.length} path(s)).`, 'SUCCESS');
       }
-      if (!config.trackedGames.includes(name)) {
-        config.trackedGames.push(name);
-      }
-      if (Array.isArray(config.hiddenGames)) {
-        config.hiddenGames = config.hiddenGames.filter((g) => g !== name);
-      }
+      if (!config.trackedGames.includes(name)) config.trackedGames.push(name);
+      if (Array.isArray(config.hiddenGames)) config.hiddenGames = config.hiddenGames.filter((g) => g !== name);
       saveConfig();
       addLog(`Added "${name}" to cloud library.`, 'SUCCESS');
       sendToast('Game Added', `"${name}" is now tracked for Google Drive cloud saves.`, 'success');
@@ -1146,7 +1588,11 @@ function createHttpServer() {
         if (body.gdriveClientId && body.gdriveClientSecret) {
           updateRcloneClientId(body.gdriveClientId, body.gdriveClientSecret);
           addLog('Saved personal Google Drive OAuth Client ID.', 'SUCCESS');
-          sendToast('Google Drive Speed Boost', 'Personal Google Drive API credentials saved.', 'success');
+          if (body.reconnect) {
+            performReconnectOAuth();
+          } else {
+            sendToast('Credentials Saved', 'Personal Google Drive API credentials saved.', 'success');
+          }
         }
         broadcastState();
         return sendJson(res, { ok: true });
@@ -1198,12 +1644,28 @@ function createHttpServer() {
 
 function startServer(customHooks = {}) {
   hooks = { ...hooks, ...customHooks };
+  initUserDataFiles();
+  config = loadConfig();
+  PORT = config.port || 47821;
+
+  // Ensure Ludusavi config exists & points to our bundled/detected rclone on first boot
+  const existingRemote = readActiveRemoteId();
+  if (!fs.existsSync(LUDUSAVI_CONFIG_PATH)) {
+    ensureLudusaviConfigured(existingRemote);
+  }
+
   return new Promise((resolve, reject) => {
     const server = createHttpServer();
     server.on('error', (err) => reject(err));
     server.listen(PORT, '127.0.0.1', () => {
       addLog(`Hydra Cloud ready on port ${PORT}`);
-      loadManifestIndexAsync();
+      if (fs.existsSync(LUDUSAVI_MANIFEST_PATH)) {
+        loadManifestIndexAsync();
+      } else {
+        // Fresh PC: download manifest in background so game search & auto-detect work immediately
+        runCommand(config.ludusaviPath, ['manifest', 'update'], 90000).then(() => loadManifestIndexAsync());
+      }
+      refreshGoogleAccountAsync();
       setInterval(pollHydraProcesses, config.pollIntervalMs || 4000);
       pollHydraProcesses();
       resolve({

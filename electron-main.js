@@ -11,7 +11,7 @@ const ASSETS_DIR = path.join(ROOT_DIR, 'assets');
 const ICON_ICO = path.join(ASSETS_DIR, 'icon.ico');
 const ICON_PNG = path.join(ASSETS_DIR, 'icon.png');
 
-app.setAppUserModelId('com.hydracloudsync.app');
+app.setAppUserModelId('com.sirethic.hydracloud');
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -97,13 +97,14 @@ function createWindow() {
 function rebuildTrayMenu(st) {
   if (!tray) return;
   const statusLabel = (st && st.statusText) ? st.statusText : 'Watching Hydra Launcher';
+  const signedIn = !!(st && st.auth && st.auth.signedIn);
   const menu = Menu.buildFromTemplate([
     { label: 'Open Hydra Cloud', click: () => showWindow() },
     { label: `Status: ${statusLabel}`, enabled: false },
     { type: 'separator' },
-    { label: 'Sync All to Google Drive', click: () => backend.triggerSync() },
-    { label: 'Pull Latest from Google Drive', click: () => backend.triggerPull() },
-    { label: 'Open Google Drive Folder', click: () => backend.openDrive() },
+    { label: 'Sync All to Google Drive', enabled: signedIn, click: () => backend.triggerSync() },
+    { label: 'Pull Latest from Google Drive', enabled: signedIn, click: () => backend.triggerPull() },
+    { label: 'Open Google Drive Folder', enabled: signedIn, click: () => backend.openDrive() },
     { type: 'separator' },
     {
       label: 'Quit Hydra Cloud',
@@ -158,11 +159,28 @@ ipcMain.handle('dialog:pickFolder', async () => {
 
 app.whenReady().then(async () => {
   backend = await startServer({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    getStartupEnabled: () => {
+      if (app.isPackaged) {
+        return !!app.getLoginItemSettings().openAtLogin;
+      }
+      return null;
+    },
+    setStartupEnabled: (enable) => {
+      if (app.isPackaged) {
+        app.setLoginItemSettings({
+          openAtLogin: !!enable,
+          args: ['--silent']
+        });
+        return true;
+      }
+      return null;
+    },
     onStateChange: (st) => {
       rebuildTrayMenu(st);
     },
     onToast: (toast) => {
-      // Show native OS notification when window is hidden/minimized
       if ((!mainWindow || !mainWindow.isVisible() || !mainWindow.isFocused()) && Notification.isSupported()) {
         try {
           new Notification({
@@ -185,7 +203,6 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', (e) => {
-  // Keep running in tray
   e.preventDefault();
 });
 
