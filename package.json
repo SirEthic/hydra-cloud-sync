@@ -16,6 +16,10 @@
     "appId": "com.sirethic.hydracloud",
     "productName": "Hydra Cloud",
     "artifactName": "Hydra-Cloud-Setup-${version}.exe",
+    "compression": "maximum",
+    "electronLanguages": [
+      "en-US"
+    ],
     "directories": {
       "output": "dist"
     },
@@ -27,16 +31,6 @@
       "ui/**/*",
       "assets/**/*",
       "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "vendor",
-        "to": "bin",
-        "filter": [
-          "ludusavi.exe",
-          "rclone.exe"
-        ]
-      }
     ],
     "win": {
       "target": [

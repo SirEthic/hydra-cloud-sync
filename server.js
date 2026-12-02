@@ -14,7 +14,8 @@ const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppDat
 
 // Writable user-data folder (works cleanly even when installed in read-only Program Files / app.asar)
 const DATA_DIR = path.join(APPDATA, 'HydraCloud');
-try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
+const BIN_DIR = path.join(DATA_DIR, 'bin');
+try { fs.mkdirSync(BIN_DIR, { recursive: true }); } catch {}
 
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const ICON_CACHE_PATH = path.join(DATA_DIR, 'icon-cache.json');
@@ -140,21 +141,25 @@ let exitSyncTimer = null;
 let pollInFlight = false;
 
 function findBinary(configuredPath, exeName, wingetPrefix) {
-  // 1. Bundled inside packaged Electron installer (resources/bin/)
+  // 1. Auto-downloaded companion binaries in %APPDATA%\HydraCloud\bin\
+  const appBin = path.join(BIN_DIR, exeName);
+  if (fs.existsSync(appBin)) return appBin;
+
+  // 2. Bundled inside packaged Electron installer (resources/bin/) if present
   if (hooks.resourcesPath) {
     const bundled = path.join(hooks.resourcesPath, 'bin', exeName);
     if (fs.existsSync(bundled)) return bundled;
   }
-  // 2. Local vendor folder (dev/build workspace)
+  // 3. Local vendor folder (dev/build workspace)
   const vendorBin = path.join(ROOT_DIR, 'vendor', exeName);
   if (fs.existsSync(vendorBin)) return vendorBin;
 
-  // 3. Explicit configured path
+  // 4. Explicit configured path
   if (configuredPath && configuredPath !== 'auto' && fs.existsSync(configuredPath)) {
     return configuredPath;
   }
 
-  // 4. WinGet Packages under current user's LOCALAPPDATA
+  // 5. WinGet Packages under current user's LOCALAPPDATA
   const wingetRoot = path.join(LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages');
   if (fs.existsSync(wingetRoot)) {
     try {
@@ -173,13 +178,100 @@ function findBinary(configuredPath, exeName, wingetPrefix) {
     } catch {}
   }
 
-  // 5. System PATH
+  // 6. System PATH
   const pathDirs = (process.env.PATH || '').split(';').filter(Boolean);
   for (const pd of pathDirs) {
     const candidate = path.join(pd, exeName);
     if (fs.existsSync(candidate)) return candidate;
   }
-  return exeName;
+  return null;
+}
+
+function downloadFileFollowingRedirects(url, destPath, redirectsLeft = 6) {
+  return new Promise((resolve, reject) => {
+    if (redirectsLeft < 0) return reject(new Error('Too many redirects'));
+    const req = https.get(url, { headers: { 'User-Agent': 'HydraCloud/1.0' }, timeout: 60000 }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return downloadFileFollowingRedirects(res.headers.location, destPath, redirectsLeft - 1).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode} downloading ${url}`));
+      }
+      const out = fs.createWriteStream(destPath);
+      res.pipe(out);
+      out.on('finish', () => out.close(() => resolve(destPath)));
+      out.on('error', reject);
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('Download timed out')); });
+  });
+}
+
+async function ensureRequiredBinaries() {
+  let changed = false;
+
+  if (!config.ludusaviPath || !fs.existsSync(config.ludusaviPath)) {
+    state.status = 'syncing';
+    state.statusText = 'First-time setup: downloading Ludusavi save engine...';
+    broadcastState();
+    addLog('Downloading Ludusavi v0.31.0 (first-time setup)...');
+    const zipPath = path.join(BIN_DIR, 'ludusavi.zip');
+    try {
+      await downloadFileFollowingRedirects('https://github.com/mtkennerly/ludusavi/releases/download/v0.31.0/ludusavi-v0.31.0-win64.zip', zipPath);
+      await runCommand('tar.exe', ['-xf', zipPath, '-C', BIN_DIR], 60000);
+      try { fs.unlinkSync(zipPath); } catch {}
+      const exe = path.join(BIN_DIR, 'ludusavi.exe');
+      if (fs.existsSync(exe)) {
+        config.ludusaviPath = exe;
+        changed = true;
+        addLog('Ludusavi installed cleanly.', 'SUCCESS');
+      }
+    } catch (err) {
+      addLog(`Failed to download Ludusavi: ${err.message}`, 'ERROR');
+    }
+  }
+
+  if (!config.rclonePath || !fs.existsSync(config.rclonePath)) {
+    state.status = 'syncing';
+    state.statusText = 'First-time setup: downloading Rclone Google Drive engine...';
+    broadcastState();
+    addLog('Downloading Rclone v1.76.0 (first-time setup)...');
+    const zipPath = path.join(BIN_DIR, 'rclone.zip');
+    const tmpDir = path.join(BIN_DIR, 'rclone-tmp');
+    try {
+      fs.mkdirSync(tmpDir, { recursive: true });
+      await downloadFileFollowingRedirects('https://github.com/rclone/rclone/releases/download/v1.76.0/rclone-v1.76.0-windows-amd64.zip', zipPath);
+      await runCommand('tar.exe', ['-xf', zipPath, '-C', tmpDir], 60000);
+      // Locate extracted rclone.exe
+      let foundExe = null;
+      for (const entry of fs.readdirSync(tmpDir, { withFileTypes: true })) {
+        const cand = entry.isDirectory() ? path.join(tmpDir, entry.name, 'rclone.exe') : path.join(tmpDir, entry.name);
+        if (cand.endsWith('rclone.exe') && fs.existsSync(cand)) { foundExe = cand; break; }
+      }
+      if (foundExe) {
+        const dest = path.join(BIN_DIR, 'rclone.exe');
+        fs.copyFileSync(foundExe, dest);
+        config.rclonePath = dest;
+        changed = true;
+        addLog('Rclone installed cleanly.', 'SUCCESS');
+      }
+    } catch (err) {
+      addLog(`Failed to download Rclone: ${err.message}`, 'ERROR');
+    } finally {
+      try { fs.unlinkSync(zipPath); } catch {}
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  if (changed) {
+    ensureLudusaviConfigured(readActiveRemoteId());
+    state.status = 'idle';
+    state.statusText = state.auth.signedIn ? 'Watching Hydra Launcher' : 'Sign in with Google to enable cloud sync';
+    broadcastState();
+  }
+  return !!(config.ludusaviPath && fs.existsSync(config.ludusaviPath) && config.rclonePath && fs.existsSync(config.rclonePath));
 }
 
 function resolveBackupPath(configuredPath) {
@@ -539,6 +631,18 @@ async function performGoogleSignIn() {
   if (state.auth.signingIn) return { ok: false, error: 'Sign-in is already in progress.' };
   state.auth.signingIn = true;
   state.status = 'syncing';
+  state.statusText = 'Preparing Google Sign-In...';
+  broadcastState();
+
+  const ready = await ensureRequiredBinaries();
+  if (!ready) {
+    state.auth.signingIn = false;
+    state.status = 'error';
+    state.statusText = 'Could not download Ludusavi/Rclone. Check internet connection.';
+    broadcastState();
+    return { ok: false, error: 'Required sync engines could not be downloaded.' };
+  }
+
   state.statusText = 'Waiting for Google Sign-In in your browser...';
   broadcastState();
 
@@ -1659,13 +1763,15 @@ function startServer(customHooks = {}) {
     server.on('error', (err) => reject(err));
     server.listen(PORT, '127.0.0.1', () => {
       addLog(`Hydra Cloud ready on port ${PORT}`);
-      if (fs.existsSync(LUDUSAVI_MANIFEST_PATH)) {
-        loadManifestIndexAsync();
-      } else {
-        // Fresh PC: download manifest in background so game search & auto-detect work immediately
-        runCommand(config.ludusaviPath, ['manifest', 'update'], 90000).then(() => loadManifestIndexAsync());
-      }
-      refreshGoogleAccountAsync();
+      ensureRequiredBinaries().then((ok) => {
+        if (!ok) return;
+        if (fs.existsSync(LUDUSAVI_MANIFEST_PATH)) {
+          loadManifestIndexAsync();
+        } else {
+          runCommand(config.ludusaviPath, ['manifest', 'update'], 90000).then(() => loadManifestIndexAsync());
+        }
+        refreshGoogleAccountAsync();
+      });
       setInterval(pollHydraProcesses, config.pollIntervalMs || 4000);
       pollHydraProcesses();
       resolve({
