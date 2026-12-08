@@ -81,6 +81,9 @@ namespace HydraCloud
         private List<string> _manifestTitles = new List<string>();
         private readonly Dictionary<string, string> _manifestSteamIds = new Dictionary<string, string>();
         private readonly Dictionary<string, string> _steamIdToTitle = new Dictionary<string, string>();
+        private List<HydraGameRecord> _hydraGames = new List<HydraGameRecord>();
+        private DateTime _lastHydraRefresh = DateTime.MinValue;
+        private readonly object _hydraLock = new object();
 
         private readonly Dictionary<int, ActiveGameProc> _activePids = new Dictionary<int, ActiveGameProc>();
         private readonly List<string> _sessionCandidates = new List<string>();
@@ -88,6 +91,10 @@ namespace HydraCloud
         private Timer _pollTimer;
         private Timer _exitSyncTimer;
         private int _pollInFlight = 0;
+        private readonly object _sm2SyncLock = new object();
+        private DateTime _lastSm2SaveWriteUtc = DateTime.MinValue;
+        private DateTime _lastSm2AchWriteUtc = DateTime.MinValue;
+        private readonly Dictionary<string, string> _sm2UnlockTimeCache = new Dictionary<string, string>();
 
         public Action<Dictionary<string, object>> OnStateBroadcast;
         public Action<Dictionary<string, object>> OnToastBroadcast;
@@ -562,9 +569,25 @@ namespace HydraCloud
                    !string.IsNullOrEmpty(RclonePath) && File.Exists(RclonePath);
         }
 
+        public void RefreshHydraLibrary(bool broadcast)
+        {
+            try
+            {
+                var list = HydraDbReader.ReadHydraLibrary();
+                lock (_hydraLock)
+                {
+                    _hydraGames = list;
+                    _lastHydraRefresh = DateTime.UtcNow;
+                }
+                if (broadcast) BroadcastState();
+            }
+            catch { }
+        }
+
         public void StartBackgroundServices()
         {
             AddLog("Hydra Cloud ready on port " + Port, "INFO");
+            RefreshHydraLibrary(false);
             Task.Run(async delegate
             {
                 bool ok = await EnsureRequiredBinariesAsync();
@@ -580,7 +603,9 @@ namespace HydraCloud
                     await RunCommandAsync(LudusaviPath, new string[] { "manifest", "update" }, 90000, null);
                     LoadManifestIndex();
                 }
+                RefreshHydraLibrary(true);
                 await authTask;
+                SyncSpiderMan2AchievementsFromSave(false);
             });
 
             int pollMs = Math.Max(2000, GetCfgInt("pollIntervalMs", 4000));
@@ -1200,7 +1225,7 @@ namespace HydraCloud
                     string yaml = File.ReadAllText(LudusaviConfigPath, Encoding.UTF8);
                     var mRet = Regex.Match(yaml, @"retention:\s*\r?\n\s+full:\s*(\d+)");
                     if (mRet.Success) int.TryParse(mRet.Groups[1].Value, out retentionFull);
-                    var mCloud = Regex.Match(yaml, @"cloud:[\s\S]*?\n\s+path:\s*""?([^\r\n""]+)""?");
+                    var mCloud = Regex.Match(yaml, @"^cloud:\r?\n(?:  [^\r\n]*\r?\n)*?  path:\s*""?([^\r\n""]+)""?", RegexOptions.Multiline);
                     if (mCloud.Success) cloudPath = mCloud.Groups[1].Value.Trim();
                 }
             }
@@ -1257,6 +1282,27 @@ namespace HydraCloud
             catch { }
         }
 
+        private string ResolveHydraCanonicalName(HydraGameRecord rec)
+        {
+            if (rec == null) return null;
+            if (!string.IsNullOrEmpty(rec.ObjectId) && string.Equals(rec.Shop, "steam", StringComparison.OrdinalIgnoreCase))
+            {
+                string mapped;
+                if (_steamIdToTitle.TryGetValue(rec.ObjectId, out mapped) && !string.IsNullOrEmpty(mapped))
+                    return mapped;
+            }
+            // Strip trademark symbols and common edition suffixes when matching manifest
+            string cleaned = Regex.Replace(rec.Title ?? "", @"[\u2122\u00AE\u00A9]", "").Trim();
+            cleaned = Regex.Replace(cleaned, @"\s*[-–:]\s*(GOTY|Game of the Year|Definitive|Ultimate|Complete|Enhanced|Remastered)\s*Edition\s*$", "", RegexOptions.IgnoreCase).Trim();
+            if (!string.IsNullOrEmpty(cleaned))
+            {
+                var cands = FindManifestCandidates(cleaned, 1);
+                if (cands.Count > 0 && string.Equals(cands[0], cleaned, StringComparison.OrdinalIgnoreCase))
+                    return cands[0];
+            }
+            return !string.IsNullOrEmpty(cleaned) ? cleaned : rec.Title;
+        }
+
         public Dictionary<string, object> BuildFullState()
         {
             var emuList = GetCfgStringList("emulatorSaveBuckets", DefaultBuckets);
@@ -1264,7 +1310,8 @@ namespace HydraCloud
             var trackedSet = new HashSet<string>(GetCfgStringList("trackedGames", new string[0]));
             var hiddenSet = new HashSet<string>(GetCfgStringList("hiddenGames", new string[0]));
 
-            var backupByCanonical = new Dictionary<string, ParsedBackup>();
+            var backupByCanonical = new Dictionary<string, ParsedBackup>(StringComparer.OrdinalIgnoreCase);
+            var canonicalCase = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (!string.IsNullOrEmpty(BackupPath) && Directory.Exists(BackupPath))
             {
                 try
@@ -1276,25 +1323,50 @@ namespace HydraCloud
                         var parsed = ParseMappingYaml(Path.Combine(dir, "mapping.yaml"), dir);
                         string canonical = !string.IsNullOrEmpty(parsed.CanonicalName) ? parsed.CanonicalName : folder;
                         backupByCanonical[canonical] = parsed;
+                        canonicalCase[canonical] = canonical;
                     }
                 }
                 catch { }
             }
 
-            var allNames = new HashSet<string>();
-            foreach (var n in trackedSet) allNames.Add(n);
-            foreach (var n in emuSet) allNames.Add(n);
+            // Refresh Hydra library periodically if stale (> 30s)
+            List<HydraGameRecord> hydraList;
+            lock (_hydraLock)
+            {
+                hydraList = new List<HydraGameRecord>(_hydraGames);
+            }
+
+            var hydraByCanonical = new Dictionary<string, HydraGameRecord>(StringComparer.OrdinalIgnoreCase);
+            foreach (var rec in hydraList)
+            {
+                string canonical = ResolveHydraCanonicalName(rec);
+                if (string.IsNullOrWhiteSpace(canonical)) continue;
+                HydraGameRecord existing;
+                if (!hydraByCanonical.TryGetValue(canonical, out existing) || (rec.Installed && !existing.Installed))
+                {
+                    hydraByCanonical[canonical] = rec;
+                    if (!canonicalCase.ContainsKey(canonical)) canonicalCase[canonical] = canonical;
+                }
+            }
+
+            var allNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var n in trackedSet) { allNames.Add(n); if (!canonicalCase.ContainsKey(n)) canonicalCase[n] = n; }
+            foreach (var n in emuSet) { allNames.Add(n); canonicalCase[n] = n; }
             foreach (var n in backupByCanonical.Keys) allNames.Add(n);
+            foreach (var n in hydraByCanonical.Keys) allNames.Add(n);
 
             var games = new List<Dictionary<string, object>>();
             long totalCloudBytes = 0;
             string newestBackup = null;
             int protectedCount = 0;
+            int installedCount = 0;
+            int uninstalledCount = 0;
 
-            foreach (string name in allNames)
+            foreach (string rawName in allNames)
             {
+                string name = canonicalCase.ContainsKey(rawName) ? canonicalCase[rawName] : rawName;
                 bool isEmu = emuSet.Contains(name);
-                if (hiddenSet.Contains(name) && !isEmu) continue;
+                if (hiddenSet.Contains(name) && !isEmu && !hydraByCanonical.ContainsKey(name)) continue;
 
                 ParsedBackup pb;
                 if (!backupByCanonical.TryGetValue(name, out pb)) pb = new ParsedBackup();
@@ -1305,12 +1377,26 @@ namespace HydraCloud
                 if (isEmu && pb.Snapshots.Count == 0) continue;
                 if (pb.Snapshots.Count > 0) protectedCount++;
 
+                HydraGameRecord hydraRec;
+                hydraByCanonical.TryGetValue(name, out hydraRec);
+                bool inHydra = (hydraRec != null);
+                bool installed = (hydraRec != null && hydraRec.Installed);
+                double playHours = (hydraRec != null && hydraRec.PlayTimeMs > 0) ? Math.Round(hydraRec.PlayTimeMs / 3600000.0, 1) : 0.0;
+
+                if (!isEmu)
+                {
+                    if (installed) installedCount++;
+                    else uninstalledCount++;
+                }
+
                 string[] emuInfo;
                 EmulatorMeta.TryGetValue(name, out emuInfo);
                 string displayName = emuInfo != null ? emuInfo[0] : name;
-                string subtitle = emuInfo != null
-                    ? emuInfo[1]
-                    : (pb.Files.Count > 0 ? (pb.Files.Count + " save file" + (pb.Files.Count == 1 ? "" : "s") + " protected") : "Ready for first backup");
+                string subtitle;
+                if (emuInfo != null) subtitle = emuInfo[1];
+                else if (pb.Files.Count > 0) subtitle = pb.Files.Count + " save file" + (pb.Files.Count == 1 ? "" : "s") + " protected";
+                else if (installed) subtitle = playHours > 0 ? ("Installed • " + playHours + "h played") : "Installed on this PC";
+                else subtitle = playHours > 0 ? ("Not installed • " + playHours + "h played") : "In Hydra account (not installed)";
 
                 Dictionary<string, object> art;
                 if (isEmu && emuInfo != null)
@@ -1323,9 +1409,15 @@ namespace HydraCloud
                 }
                 else
                 {
-                    string sid;
-                    _manifestSteamIds.TryGetValue(name, out sid);
-                    art = GetSteamArt(sid, true);
+                    string sid = (hydraRec != null && !string.IsNullOrEmpty(hydraRec.ObjectId) && string.Equals(hydraRec.Shop, "steam", StringComparison.OrdinalIgnoreCase))
+                        ? hydraRec.ObjectId : null;
+                    if (string.IsNullOrEmpty(sid)) _manifestSteamIds.TryGetValue(name, out sid);
+                    // Only lazy-fetch steamcmd icons when Hydra didn't already give us an iconUrl
+                    bool needIconFetch = (hydraRec == null || string.IsNullOrEmpty(hydraRec.IconUrl)) && (installed || pb.Snapshots.Count > 0 || trackedSet.Contains(name));
+                    art = GetSteamArt(sid, needIconFetch);
+                    if (hydraRec != null && !string.IsNullOrEmpty(hydraRec.IconUrl)) art["iconUrl"] = hydraRec.IconUrl;
+                    if (art["coverUrl"] == null && hydraRec != null && !string.IsNullOrEmpty(hydraRec.LibraryImageUrl)) art["coverUrl"] = hydraRec.LibraryImageUrl;
+                    if (art["heroUrl"] == null && hydraRec != null && !string.IsNullOrEmpty(hydraRec.HeroUrl)) art["heroUrl"] = hydraRec.HeroUrl;
                 }
 
                 var item = new Dictionary<string, object>
@@ -1334,6 +1426,10 @@ namespace HydraCloud
                     { "displayName", displayName },
                     { "subtitle", subtitle },
                     { "isEmulatorBucket", isEmu },
+                    { "inHydra", inHydra },
+                    { "installed", installed },
+                    { "playTimeHours", playHours },
+                    { "executablePath", hydraRec != null ? hydraRec.ExecutablePath : null },
                     { "tracked", trackedSet.Contains(name) || isEmu },
                     { "hasBackup", pb.Snapshots.Count > 0 },
                     { "totalSize", pb.TotalSize },
@@ -1355,10 +1451,12 @@ namespace HydraCloud
             {
                 bool ae = (bool)a["isEmulatorBucket"], be = (bool)b["isEmulatorBucket"];
                 if (ae != be) return ae ? 1 : -1;
+                bool ai = (bool)a["installed"], bi = (bool)b["installed"];
+                if (ai != bi) return ai ? -1 : 1;
                 bool ah = (bool)a["hasBackup"], bh = (bool)b["hasBackup"];
                 if (ah != bh) return ah ? -1 : 1;
-                string al = a["lastBackupAt"] as string, bl = b["lastBackupAt"] as string;
-                if (al != null && bl != null && al != bl) return string.CompareOrdinal(bl, al);
+                double ap = Convert.ToDouble(a["playTimeHours"]), bp = Convert.ToDouble(b["playTimeHours"]);
+                if (ap != bp) return bp.CompareTo(ap);
                 return string.Compare(a["displayName"].ToString(), b["displayName"].ToString(), StringComparison.OrdinalIgnoreCase);
             });
 
@@ -1383,6 +1481,9 @@ namespace HydraCloud
                 { "lastSyncAt", LastSyncAt ?? newestBackup },
                 { "totalCloudBytes", totalCloudBytes },
                 { "protectedCount", protectedCount },
+                { "installedCount", installedCount },
+                { "uninstalledCount", uninstalledCount },
+                { "hydraLibraryCount", hydraList.Count },
                 { "manifestCount", ManifestCount },
                 { "username", Environment.UserName },
                 { "auth", new Dictionary<string, object>
@@ -1606,6 +1707,13 @@ namespace HydraCloud
                     foreach (string b in GetCfgStringList("emulatorSaveBuckets", DefaultBuckets)) addTarget(b);
                 }
 
+                if (singleGame == null ||
+                    (!string.IsNullOrEmpty(matchedTitle) && matchedTitle.IndexOf("Spider-Man 2", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (singleGame != null && (singleGame.IndexOf("Spider-Man 2", StringComparison.OrdinalIgnoreCase) >= 0 || singleGame.IndexOf("RUNE", StringComparison.OrdinalIgnoreCase) >= 0)))
+                {
+                    SyncSpiderMan2AchievementsFromSave(true);
+                }
+
                 AddLog((reason ?? "Sync") + ": backing up " + targets.Count + " target(s)...", "INFO");
                 SyncLabel = !string.IsNullOrEmpty(matchedTitle)
                     ? ("Uploading \"" + matchedTitle + "\" to Google Drive...")
@@ -1630,11 +1738,25 @@ namespace HydraCloud
                     StatusText = (_activePids.Count > 0 && ActiveGame != null) ? ("Playing: " + ActiveGame["displayName"]) : "Watching Hydra Launcher";
                     var gm = Regex.Match(res.StdOut, @"Games:\s*([^\r\n]+)");
                     var sm = Regex.Match(res.StdOut, @"Size:\s*([^\r\n]+)");
-                    string detail = (gm.Success && sm.Success) ? (gm.Groups[1].Value.Trim() + " (" + sm.Groups[1].Value.Trim() + ")") : "Up to date";
-                    AddLog("Synced to Google Drive — " + detail, "SUCCESS");
-                    SendToast("Cloud Saves Synced", !string.IsNullOrEmpty(matchedTitle) ? ("\"" + matchedTitle + "\" is backed up to Google Drive.") : ("Synced to Google Drive: " + detail), "success");
+                    bool foundZero = gm.Success && Regex.IsMatch(gm.Groups[1].Value.Trim(), @"^0\b");
+                    if (singleGame != null && foundZero)
+                    {
+                        AddLog("No local save files found on this PC for \"" + singleGame + "\".", "INFO");
+                        SendToast("No Local Saves Found", "No save files were found on this PC for \"" + singleGame + "\".", "info");
+                    }
+                    else
+                    {
+                        if (singleGame != null)
+                        {
+                            var trk = GetCfgStringList("trackedGames", new string[0]);
+                            if (!trk.Contains(singleGame)) { trk.Add(singleGame); Config["trackedGames"] = trk.ToArray(); SaveConfig(); }
+                        }
+                        string detail = (gm.Success && sm.Success) ? (gm.Groups[1].Value.Trim() + " (" + sm.Groups[1].Value.Trim() + ")") : "Up to date";
+                        AddLog("Synced to Google Drive — " + detail, "SUCCESS");
+                        SendToast("Cloud Saves Synced", !string.IsNullOrEmpty(matchedTitle) ? ("\"" + matchedTitle + "\" is backed up to Google Drive.") : ("Synced to Google Drive: " + detail), "success");
+                    }
                     BroadcastState();
-                    return new Dictionary<string, object> { { "ok", true }, { "detail", detail } };
+                    return new Dictionary<string, object> { { "ok", true }, { "foundZero", foundZero } };
                 }
                 else
                 {
@@ -1914,11 +2036,16 @@ namespace HydraCloud
             if (Interlocked.CompareExchange(ref _pollInFlight, 1, 0) != 0) return;
             try
             {
+                PollSpiderMan2LiveAchievements();
+
                 var hydraProcs = Process.GetProcessesByName("Hydra");
-                bool hydraOpen = hydraProcs.Length > 0;
+                var hydraNeoProcs = Process.GetProcessesByName("Hydra Neo");
+                bool hydraOpen = hydraProcs.Length > 0 || hydraNeoProcs.Length > 0;
                 foreach (var hp in hydraProcs) hp.Dispose();
+                foreach (var hp in hydraNeoProcs) hp.Dispose();
 
                 if (hydraOpen != HydraRunning) { HydraRunning = hydraOpen; BroadcastState(); }
+                if ((DateTime.UtcNow - _lastHydraRefresh).TotalSeconds >= 30) RefreshHydraLibrary(false);
                 if (!hydraOpen && _activePids.Count == 0) return;
 
                 var byPid = new Dictionary<int, Tuple<int, string, string>>();
@@ -1935,7 +2062,7 @@ namespace HydraCloud
                             string name = (mo["Name"] ?? "").ToString();
                             string exe = mo["ExecutablePath"] != null ? mo["ExecutablePath"].ToString() : "";
                             byPid[pid] = Tuple.Create(ppid, name, exe);
-                            if (name.Equals("hydra.exe", StringComparison.OrdinalIgnoreCase)) hydraPids.Add(pid);
+                            if (name.Equals("hydra.exe", StringComparison.OrdinalIgnoreCase) || name.Equals("hydra neo.exe", StringComparison.OrdinalIgnoreCase)) hydraPids.Add(pid);
                         }
                         catch { }
                     }
@@ -2041,8 +2168,19 @@ namespace HydraCloud
                     }
                     else
                     {
+                        bool wasSm2 = (lastDisp.IndexOf("Spider-Man 2", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                            _sessionExePaths.Any(delegate(string ep) { return ep != null && ep.IndexOf("Spider-Man2", StringComparison.OrdinalIgnoreCase) >= 0; });
                         _sessionCandidates.Clear();
                         _sessionExePaths.Clear();
+                        if (wasSm2)
+                        {
+                            int delaySec = GetCfgInt("postExitDelaySeconds", 3);
+                            _exitSyncTimer = new Timer(delegate
+                            {
+                                if (_exitSyncTimer != null) { _exitSyncTimer.Dispose(); _exitSyncTimer = null; }
+                                Task.Run(delegate { SyncSpiderMan2AchievementsFromSave(true); });
+                            }, null, delaySec * 1000, Timeout.Infinite);
+                        }
                         Status = "idle";
                         StatusText = AuthSignedIn ? "Watching Hydra Launcher" : "Sign in with Google to enable cloud sync";
                         BroadcastState();
@@ -2051,6 +2189,398 @@ namespace HydraCloud
             }
             catch { }
             finally { Interlocked.Exchange(ref _pollInFlight, 0); }
+        }
+
+        // --- Read-only Marvel's Spider-Man 2 (.save DAT1 Awards) -> achievements.ini sync ---
+        private static int FindBytes(byte[] haystack, byte[] needle, int start, int end)
+        {
+            if (end < 0 || end > haystack.Length) end = haystack.Length;
+            int limit = end - needle.Length;
+            byte first = needle[0];
+            for (int i = start; i <= limit; i++)
+            {
+                if (haystack[i] == first)
+                {
+                    bool match = true;
+                    for (int j = 1; j < needle.Length; j++)
+                    {
+                        if (haystack[i + j] != needle[j]) { match = false; break; }
+                    }
+                    if (match) return i;
+                }
+            }
+            return -1;
+        }
+
+        private static string ReadCStr(byte[] data, int offset)
+        {
+            int end = offset;
+            while (end < data.Length && data[end] != 0) end++;
+            return Encoding.ASCII.GetString(data, offset, end - offset);
+        }
+
+        private static Dictionary<string, object> ParseDat1Object(byte[] fullData, byte[] buf, ref int pos)
+        {
+            int p = (pos + 3) & ~3;
+            while (p + 4 <= buf.Length && buf[p] == 0 && buf[p + 1] == 0 && buf[p + 2] == 0 && buf[p + 3] == 0)
+                p += 4;
+            if (p + 12 > buf.Length || buf[p] != 0x44 || buf[p + 1] != 0x00 || buf[p + 2] != 0x15 || buf[p + 3] != 0x03)
+                throw new InvalidDataException("Invalid DAT1 object header at 0x" + p.ToString("X"));
+
+            uint count = BitConverter.ToUInt32(buf, p + 4);
+            uint totalSize = BitConverter.ToUInt32(buf, p + 8);
+            int cur = p + 12;
+
+            uint[] types = new uint[count];
+            for (int i = 0; i < count; i++)
+            {
+                types[i] = BitConverter.ToUInt32(buf, cur + 4);
+                cur += 8;
+            }
+
+            string[] names = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                int nameOff = (int)BitConverter.ToUInt32(buf, cur);
+                names[i] = ReadCStr(fullData, nameOff);
+                cur += 4;
+            }
+
+            var result = new Dictionary<string, object>();
+            for (int i = 0; i < count; i++)
+            {
+                uint t = (types[i] >> 24) & 0xFF;
+                switch (t)
+                {
+                    case 0x0f:
+                        result[names[i]] = (buf[cur] != 0);
+                        cur += 1;
+                        break;
+                    case 0x00:
+                        result[names[i]] = (int)buf[cur];
+                        cur += 1;
+                        break;
+                    case 0x01:
+                        cur = (cur + 1) & ~1;
+                        result[names[i]] = (int)BitConverter.ToUInt16(buf, cur);
+                        cur += 2;
+                        break;
+                    case 0x02:
+                        cur = (cur + 3) & ~3;
+                        result[names[i]] = BitConverter.ToUInt32(buf, cur);
+                        cur += 4;
+                        break;
+                    case 0x04:
+                        cur = (cur + 3) & ~3;
+                        result[names[i]] = BitConverter.ToSingle(buf, cur);
+                        cur += 4;
+                        break;
+                    case 0x05:
+                        cur = (cur + 3) & ~3;
+                        result[names[i]] = BitConverter.ToInt32(buf, cur);
+                        cur += 4;
+                        break;
+                    case 0x06:
+                        cur = (cur + 7) & ~7;
+                        result[names[i]] = BitConverter.ToUInt64(buf, cur);
+                        cur += 8;
+                        break;
+                    case 0x0a:
+                        cur = (cur + 3) & ~3;
+                        int slen = (int)BitConverter.ToUInt32(buf, cur);
+                        result[names[i]] = Encoding.ASCII.GetString(buf, cur + 16, slen).TrimEnd('\0');
+                        cur += 16 + slen;
+                        break;
+                    case 0x0d:
+                        cur = (cur + 3) & ~3;
+                        result[names[i]] = ParseDat1Object(fullData, buf, ref cur);
+                        break;
+                    default:
+                        throw new InvalidDataException("Unsupported DAT1 field type 0x" + t.ToString("X2"));
+                }
+            }
+
+            int minEnd = p + 4 + (int)totalSize;
+            pos = Math.Max(cur, minEnd);
+            return result;
+        }
+
+        private static Dictionary<string, bool> ReadSpiderMan2SaveAwards(string savePath)
+        {
+            byte[] data;
+            using (var fs = File.Open(savePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                data = new byte[fs.Length];
+                int read = 0;
+                while (read < data.Length)
+                {
+                    int n = fs.Read(data, read, data.Length - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+            }
+
+            if (data.Length < 28 || data[0] != 0x31 || data[1] != 0x54 || data[2] != 0x41 || data[3] != 0x44)
+                return null;
+
+            int nsec = (int)BitConverter.ToUInt32(data, 12);
+            int off = 16;
+            int sec1Off = -1, sec1Size = 0, strEnd = int.MaxValue;
+            for (int i = 0; i < nsec; i++)
+            {
+                uint tag = BitConverter.ToUInt32(data, off);
+                int soff = (int)BitConverter.ToUInt32(data, off + 4);
+                int ssize = (int)BitConverter.ToUInt32(data, off + 8);
+                if (soff < strEnd) strEnd = soff;
+                if (tag == 0x65f6fa6e) { sec1Off = soff; sec1Size = ssize; }
+                off += 12;
+            }
+            if (sec1Off < 0) return null;
+
+            byte[] needleStr = new byte[] { 0x00, 0x41, 0x77, 0x61, 0x72, 0x64, 0x73, 0x00 };
+            int strIdx = FindBytes(data, needleStr, off, strEnd);
+            if (strIdx < 0) return null;
+            uint awardsAbsOff = (uint)(strIdx + 1);
+
+            byte[] sec1 = new byte[sec1Size];
+            Buffer.BlockCopy(data, sec1Off, sec1, 0, sec1Size);
+
+            byte[] ob = BitConverter.GetBytes(awardsAbsOff);
+            byte[] pat = new byte[] { 0x99, 0xad, 0x92, 0x1b, 0x10, 0x00, 0x00, 0x0d, ob[0], ob[1], ob[2], ob[3] };
+            int hit = FindBytes(sec1, pat, 0, sec1.Length);
+            if (hit < 0) return null;
+
+            int parsePos = hit + 12;
+            var awardsDict = ParseDat1Object(data, sec1, ref parsePos);
+            var unlocked = new Dictionary<string, bool>();
+            foreach (var kv in awardsDict)
+            {
+                var entry = kv.Value as Dictionary<string, object>;
+                if (entry == null) continue;
+                object codeObj, awardSaveObj;
+                if (!entry.TryGetValue("CodeName", out codeObj) || !entry.TryGetValue("AwardSave", out awardSaveObj)) continue;
+                var awardSave = awardSaveObj as Dictionary<string, object>;
+                if (awardSave == null) continue;
+                object objVal;
+                if (!awardSave.TryGetValue("Obj", out objVal)) continue;
+                var obj = objVal as Dictionary<string, object>;
+                if (obj == null) continue;
+                object givenObj;
+                if (obj.TryGetValue("PrizeGiven", out givenObj) && givenObj is bool)
+                {
+                    string code = codeObj.ToString();
+                    if (!unlocked.ContainsKey(code) || (bool)givenObj)
+                        unlocked[code] = (bool)givenObj;
+                }
+            }
+            return unlocked;
+        }
+
+        private void PollSpiderMan2LiveAchievements()
+        {
+            try
+            {
+                var sm2Procs = Process.GetProcessesByName("Spider-Man2");
+                bool sm2Running = sm2Procs.Length > 0;
+                foreach (var p in sm2Procs) p.Dispose();
+                if (!sm2Running) return;
+
+                string runeDir = @"C:\Users\Public\Documents\Steam\RUNE\2651280";
+                string achPath = Path.Combine(runeDir, "achievements.ini");
+                string docsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Marvel's Spider-Man 2");
+                if (!Directory.Exists(runeDir) || !Directory.Exists(docsDir)) return;
+
+                DateTime newestSaveUtc = DateTime.MinValue;
+                foreach (string sub in Directory.GetDirectories(docsDir))
+                {
+                    try
+                    {
+                        foreach (string sf in Directory.GetFiles(sub, "slot*.save"))
+                        {
+                            DateTime wt = File.GetLastWriteTimeUtc(sf);
+                            if (wt > newestSaveUtc) newestSaveUtc = wt;
+                        }
+                    }
+                    catch { }
+                }
+
+                DateTime achWriteUtc = File.Exists(achPath) ? File.GetLastWriteTimeUtc(achPath) : DateTime.MinValue;
+                DateTime nowUtc = DateTime.UtcNow;
+
+                bool saveChanged = newestSaveUtc > _lastSm2SaveWriteUtc && (nowUtc - newestSaveUtc).TotalMilliseconds >= 1200;
+                bool achChanged = achWriteUtc > _lastSm2AchWriteUtc && (nowUtc - achWriteUtc).TotalMilliseconds >= 1200;
+
+                if (saveChanged || achChanged)
+                {
+                    _lastSm2SaveWriteUtc = newestSaveUtc;
+                    SyncSpiderMan2AchievementsFromSave(false, true);
+                    if (File.Exists(achPath)) _lastSm2AchWriteUtc = File.GetLastWriteTimeUtc(achPath);
+                }
+            }
+            catch { }
+        }
+
+        public int SyncSpiderMan2AchievementsFromSave(bool notifyToast)
+        {
+            return SyncSpiderMan2AchievementsFromSave(notifyToast, false);
+        }
+
+        public int SyncSpiderMan2AchievementsFromSave(bool notifyToast, bool allowWhileRunning)
+        {
+            lock (_sm2SyncLock)
+            {
+                try
+                {
+                    if (!allowWhileRunning)
+                    {
+                        var sm2Procs = Process.GetProcessesByName("Spider-Man2");
+                        bool sm2Running = sm2Procs.Length > 0;
+                        foreach (var p in sm2Procs) p.Dispose();
+                        if (sm2Running) return 0;
+                    }
+
+                    string runeDir = @"C:\Users\Public\Documents\Steam\RUNE\2651280";
+                    string achPath = Path.Combine(runeDir, "achievements.ini");
+                    string docsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Marvel's Spider-Man 2");
+                    if (!Directory.Exists(runeDir) || !Directory.Exists(docsDir)) return 0;
+
+                    var saveFiles = new List<string>();
+                    foreach (string sub in Directory.GetDirectories(docsDir))
+                    {
+                        try { saveFiles.AddRange(Directory.GetFiles(sub, "slot*.save")); } catch { }
+                    }
+                    if (saveFiles.Count == 0) return 0;
+
+                    var earned = new HashSet<string>();
+                    foreach (string sf in saveFiles)
+                    {
+                        try
+                        {
+                            var parsed = ReadSpiderMan2SaveAwards(sf);
+                            if (parsed == null) continue;
+                            foreach (var kv in parsed)
+                            {
+                                if (kv.Value) earned.Add(kv.Key);
+                            }
+                        }
+                        catch { }
+                    }
+                    if (earned.Count == 0) return 0;
+
+                    var entries = new Dictionary<string, Dictionary<string, string>>();
+                    var order = new List<string>();
+                    if (File.Exists(achPath))
+                    {
+                        string curSec = null;
+                        foreach (string rawLine in File.ReadAllLines(achPath, Encoding.UTF8))
+                        {
+                            string line = rawLine.Trim();
+                            if (line.StartsWith("[") && line.EndsWith("]") && line.Length > 2)
+                            {
+                                curSec = line.Substring(1, line.Length - 2);
+                                if (curSec != "SteamAchievements" && !entries.ContainsKey(curSec))
+                                {
+                                    entries[curSec] = new Dictionary<string, string>();
+                                    order.Add(curSec);
+                                }
+                            }
+                            else if (curSec != null && curSec != "SteamAchievements")
+                            {
+                                int eq = line.IndexOf('=');
+                                if (eq > 0)
+                                {
+                                    string k = line.Substring(0, eq).Trim();
+                                    string v = line.Substring(eq + 1).Trim();
+                                    entries[curSec][k] = v;
+                                }
+                            }
+                        }
+                    }
+
+                    // Preserve existing unlock timestamps in memory in case the game overwrites achievements.ini
+                    foreach (var kv in entries)
+                    {
+                        string ut;
+                        if (kv.Value.TryGetValue("UnlockTime", out ut) && !string.IsNullOrEmpty(ut) && !_sm2UnlockTimeCache.ContainsKey(kv.Key))
+                        {
+                            _sm2UnlockTimeCache[kv.Key] = ut;
+                        }
+                    }
+
+                    long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    var added = new List<string>();
+                    var sortedEarned = earned.ToList();
+                    sortedEarned.Sort(StringComparer.Ordinal);
+
+                    foreach (string code in sortedEarned)
+                    {
+                        bool already = entries.ContainsKey(code) && entries[code].ContainsKey("Achieved") && entries[code]["Achieved"] == "1";
+                        if (!already)
+                        {
+                            string unlockTime;
+                            if (!_sm2UnlockTimeCache.TryGetValue(code, out unlockTime))
+                            {
+                                unlockTime = nowUnix.ToString();
+                                _sm2UnlockTimeCache[code] = unlockTime;
+                            }
+                            entries[code] = new Dictionary<string, string>
+                            {
+                                { "Achieved", "1" },
+                                { "CurProgress", "0" },
+                                { "MaxProgress", "0" },
+                                { "UnlockTime", unlockTime }
+                            };
+                            if (!order.Contains(code)) order.Add(code);
+                            added.Add(code);
+                        }
+                    }
+
+                    if (added.Count == 0) return 0;
+
+                    if (File.Exists(achPath))
+                    {
+                        try { File.Copy(achPath, achPath + ".bak", true); } catch { }
+                    }
+
+                    var sb = new StringBuilder();
+                    foreach (string id in order)
+                    {
+                        sb.Append("[").Append(id).Append("]\r\n");
+                        var d = entries[id];
+                        string[] keyOrder = new string[] { "Achieved", "CurProgress", "MaxProgress", "UnlockTime" };
+                        var written = new HashSet<string>();
+                        foreach (string k in keyOrder)
+                        {
+                            if (d.ContainsKey(k)) { sb.Append(k).Append("=").Append(d[k]).Append("\r\n"); written.Add(k); }
+                        }
+                        foreach (var kv in d)
+                        {
+                            if (!written.Contains(kv.Key)) sb.Append(kv.Key).Append("=").Append(kv.Value).Append("\r\n");
+                        }
+                        sb.Append("\r\n");
+                    }
+                    sb.Append("[SteamAchievements]\r\n");
+                    for (int i = 0; i < order.Count; i++)
+                    {
+                        sb.Append(i.ToString("D5")).Append("=").Append(order[i]).Append("\r\n");
+                    }
+                    sb.Append("Count=").Append(order.Count).Append("\r\n");
+
+                    File.WriteAllText(achPath, sb.ToString(), Utf8NoBom);
+                    _lastSm2AchWriteUtc = File.GetLastWriteTimeUtc(achPath);
+                    AddLog("Spider-Man 2: synced " + added.Count + " new achievement(s) from save file (" + string.Join(", ", added.ToArray()) + ").", "SUCCESS");
+                    if (notifyToast)
+                    {
+                        SendToast("Achievements Synced", "Unlocked " + added.Count + " Spider-Man 2 achievement(s) from your save.", "success");
+                    }
+                    return added.Count;
+                }
+                catch (Exception ex)
+                {
+                    AddLog("Spider-Man 2 achievement sync warning: " + ex.Message, "WARN");
+                    return 0;
+                }
+            }
         }
     }
 }

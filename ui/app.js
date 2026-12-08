@@ -194,8 +194,21 @@ function renderAll(st) {
     : (st.hydraRunning ? 'Connected' : 'Not running');
 
   // Stats
+  const nonEmuGames = st.games.filter((g) => !g.isEmulatorBucket);
+  const instGames = nonEmuGames.filter((g) => g.installed);
+  const uninstGames = nonEmuGames.filter((g) => !g.installed);
+  const backedGames = st.games.filter((g) => g.hasBackup);
+
   $('nav-game-count').textContent = st.games.length;
-  $('stat-games').textContent = `${st.protectedCount} / ${st.games.length}`;
+  $('stat-games').textContent = `${st.protectedCount} backed up`;
+  const statSub = $('stat-games').nextElementSibling;
+  if (statSub) statSub.textContent = `${instGames.length} installed • ${uninstGames.length} not installed`;
+
+  $('pill-all-cnt').textContent = `(${st.games.length})`;
+  $('pill-inst-cnt').textContent = `(${instGames.length})`;
+  $('pill-uninst-cnt').textContent = `(${uninstGames.length})`;
+  $('pill-backed-cnt').textContent = `(${backedGames.length})`;
+
   $('stat-size').textContent = formatBytes(st.totalCloudBytes);
   $('stat-folder').textContent = `My Drive / ${st.config.cloudFolder}`;
   $('stat-last').textContent = timeAgo(st.lastSyncAt);
@@ -223,92 +236,205 @@ function renderAll(st) {
   if (currentView === 'detail' && selectedGameName) renderDetailView(selectedGameName);
 }
 
+let sidebarUninstalledExpanded = false;
+
+function renderSidebarRow(g) {
+  const active = currentView === 'detail' && selectedGameName === g.name;
+  const iconSrc = g.iconUrl || g.coverUrl;
+  const thumb = iconSrc
+    ? `<div class="sidebar-game-thumb"><img src="${escapeHtml(iconSrc)}" alt="" loading="lazy" onerror="this.parentNode.textContent='${escapeHtml(monogram(g.displayName))}'"></div>`
+    : `<div class="sidebar-game-thumb">${escapeHtml(monogram(g.displayName))}</div>`;
+
+  return `
+    <button class="sidebar-game-item ${active ? 'active' : ''}" data-game="${escapeHtml(g.name)}">
+      ${thumb}
+      <span class="sidebar-game-name">${escapeHtml(g.displayName)}</span>
+      <span class="sync-tiny-dot ${g.hasBackup ? '' : 'pending'}" title="${g.hasBackup ? 'Backed up on Google Drive' : 'Not backed up yet'}"></span>
+    </button>
+  `;
+}
+
 function renderSidebarGames() {
   if (!currentState) return;
   const container = $('sidebar-games');
-  container.innerHTML = currentState.games.map((g) => {
-    const active = currentView === 'detail' && selectedGameName === g.name;
-    const iconSrc = g.iconUrl || g.coverUrl;
-    const thumb = iconSrc
-      ? `<div class="sidebar-game-thumb"><img src="${escapeHtml(iconSrc)}" alt="" onerror="this.parentNode.textContent='${escapeHtml(monogram(g.displayName))}'"></div>`
-      : `<div class="sidebar-game-thumb">${escapeHtml(monogram(g.displayName))}</div>`;
+  const installed = currentState.games.filter((g) => !g.isEmulatorBucket && g.installed);
+  const uninstalled = currentState.games.filter((g) => !g.isEmulatorBucket && !g.installed);
+  const emu = currentState.games.filter((g) => g.isEmulatorBucket);
 
-    return `
-      <button class="sidebar-game-item ${active ? 'active' : ''}" data-game="${escapeHtml(g.name)}">
-        ${thumb}
-        <span class="sidebar-game-name">${escapeHtml(g.displayName)}</span>
-        <span class="sync-tiny-dot ${g.hasBackup ? '' : 'pending'}"></span>
-      </button>
-    `;
-  }).join('');
+  let html = '';
+  if (installed.length > 0) {
+    html += `<div class="sidebar-group-label" data-group="installed"><span>Installed (${installed.length})</span></div>`;
+    html += installed.map(renderSidebarRow).join('');
+  }
+  if (emu.length > 0) {
+    html += `<div class="sidebar-group-label" data-group="emu"><span>Emulator Saves (${emu.length})</span></div>`;
+    html += emu.map(renderSidebarRow).join('');
+  }
+  if (uninstalled.length > 0) {
+    html += `<div class="sidebar-group-label" id="toggle-uninstalled-sidebar"><span>Not Installed (${uninstalled.length})</span><span>${sidebarUninstalledExpanded ? '▾' : '▸'}</span></div>`;
+    if (sidebarUninstalledExpanded) {
+      html += uninstalled.map(renderSidebarRow).join('');
+    }
+  }
+
+  container.innerHTML = html;
+
+  const toggleBtn = $('toggle-uninstalled-sidebar');
+  if (toggleBtn) {
+    toggleBtn.addEventListener('click', () => {
+      sidebarUninstalledExpanded = !sidebarUninstalledExpanded;
+      renderSidebarGames();
+    });
+  }
 
   container.querySelectorAll('.sidebar-game-item').forEach((btn) => {
     btn.addEventListener('click', () => switchView('detail', btn.dataset.game));
   });
 }
 
+function buildGameCardHtml(g, syncing, signedIn) {
+  const isThisSyncing = syncing && (currentState.syncProgress.target === g.name || currentState.syncProgress.target === 'all');
+  let badgeHtml;
+  if (g.isEmulatorBucket) {
+    badgeHtml = `<span class="badge badge-emu">Emulator Saves</span>`;
+  } else if (g.hasBackup) {
+    badgeHtml = `<span class="badge badge-synced">Synced</span>`;
+  } else if (g.installed) {
+    badgeHtml = `<span class="badge badge-installed">Installed</span>`;
+  } else {
+    badgeHtml = `<span class="badge badge-pending">Not Installed</span>`;
+  }
+
+  const coverHtml = g.coverUrl
+    ? `<img class="game-cover-img" src="${escapeHtml(g.coverUrl)}" alt="${escapeHtml(g.displayName)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';">
+       <div class="game-cover-fallback" style="display:none;"><div class="game-cover-fallback-mono">${escapeHtml(monogram(g.displayName))}</div><div class="game-cover-fallback-tag">${g.isEmulatorBucket ? 'Emulator Bucket' : 'Cloud Save'}</div></div>`
+    : `<div class="game-cover-fallback"><div class="game-cover-fallback-mono">${escapeHtml(monogram(g.displayName))}</div><div class="game-cover-fallback-tag">${g.isEmulatorBucket ? 'Emulator Bucket' : 'Cloud Save'}</div></div>`;
+
+  const metaLeft = g.hasBackup
+    ? `${formatBytes(g.totalSize)} • ${g.snapshots.length} snap${g.snapshots.length === 1 ? '' : 's'}`
+    : (g.playTimeHours > 0 ? `${g.playTimeHours}h played` : (g.installed ? 'Installed on PC' : 'Not installed'));
+  const metaRight = g.hasBackup ? timeAgo(g.lastBackupAt) : (g.installed ? 'Ready' : 'Hydra');
+
+  const uploadLabel = isThisSyncing ? 'Uploading...' : (g.hasBackup ? 'Sync Save' : 'Upload Save');
+  const uploadIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
+
+  return `
+    <div class="game-card" data-game="${escapeHtml(g.name)}">
+      <div class="game-cover-wrap">
+        ${coverHtml}
+        <div class="game-cover-vignette"></div>
+        <div class="cover-badge-top">${badgeHtml}</div>
+      </div>
+      <div class="game-card-body">
+        <div class="game-card-title" title="${escapeHtml(g.displayName)}">${escapeHtml(g.displayName)}</div>
+        <div class="game-card-meta">
+          <span>${escapeHtml(metaLeft)}</span>
+          <span>${escapeHtml(metaRight)}</span>
+        </div>
+        <div class="game-card-actions">
+          <button class="card-action-btn ${g.hasBackup ? '' : 'primary'} js-quick-sync" data-game="${escapeHtml(g.name)}" ${syncing || !signedIn ? 'disabled' : ''}>
+            ${uploadIcon} ${uploadLabel}
+          </button>
+          ${g.hasBackup ? `<button class="card-action-btn js-card-details" data-game="${escapeHtml(g.name)}" style="flex:0 0 auto;">Versions</button>` : ''}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderGamesGrid() {
   if (!currentState) return;
-  const grid = $('games-grid');
+  const container = $('games-container');
   const q = searchQuery.trim().toLowerCase();
   const syncing = !!(currentState.syncProgress && currentState.syncProgress.active);
+  const signedIn = !!(currentState.auth && currentState.auth.signedIn);
 
-  const list = currentState.games.filter((g) => {
-    if (activeFilter === 'games' && g.isEmulatorBucket) return false;
+  const filtered = currentState.games.filter((g) => {
+    if (activeFilter === 'installed' && (g.isEmulatorBucket || !g.installed)) return false;
+    if (activeFilter === 'uninstalled' && (g.isEmulatorBucket || g.installed)) return false;
+    if (activeFilter === 'backedup' && !g.hasBackup) return false;
     if (activeFilter === 'emu' && !g.isEmulatorBucket) return false;
     if (q && !g.displayName.toLowerCase().includes(q) && !g.name.toLowerCase().includes(q)) return false;
     return true;
   });
 
-  if (list.length === 0) {
-    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No matching games found. Click <strong>Add Game</strong> to track any game.</div>`;
+  if (filtered.length === 0) {
+    container.innerHTML = `<div class="empty-state">No matching games found. Try a different search or click <strong>+ Add Game</strong> to track any game manually.</div>`;
     return;
   }
 
-  grid.innerHTML = list.map((g) => {
-    const badgeHtml = g.isEmulatorBucket
-      ? `<span class="badge badge-emu">Emulator Saves</span>`
-      : (g.hasBackup
-        ? `<span class="badge badge-synced">Synced</span>`
-        : `<span class="badge badge-pending">Pending</span>`);
+  let html = '';
+  if (activeFilter === 'all') {
+    const installed = filtered.filter((g) => !g.isEmulatorBucket && g.installed);
+    const uninstalled = filtered.filter((g) => !g.isEmulatorBucket && !g.installed);
+    const emu = filtered.filter((g) => g.isEmulatorBucket);
 
-    const coverHtml = g.coverUrl
-      ? `<img class="game-cover-img" src="${escapeHtml(g.coverUrl)}" alt="${escapeHtml(g.displayName)}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';">
-         <div class="game-cover-fallback" style="display:none;"><div class="game-cover-fallback-mono">${escapeHtml(monogram(g.displayName))}</div><div class="game-cover-fallback-tag">${g.isEmulatorBucket ? 'Emulator Bucket' : 'Cloud Save'}</div></div>`
-      : `<div class="game-cover-fallback"><div class="game-cover-fallback-mono">${escapeHtml(monogram(g.displayName))}</div><div class="game-cover-fallback-tag">${g.isEmulatorBucket ? 'Emulator Bucket' : 'Cloud Save'}</div></div>`;
-
-    return `
-      <div class="game-card" data-game="${escapeHtml(g.name)}">
-        <div class="game-cover-wrap">
-          ${coverHtml}
-          <div class="game-cover-vignette"></div>
-          <div class="cover-badge-top">${badgeHtml}</div>
-          <button class="cover-sync-fab js-quick-sync" data-game="${escapeHtml(g.name)}" title="Sync to Google Drive" ${syncing ? 'disabled' : ''}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-          </button>
-        </div>
-        <div class="game-card-body">
-          <div class="game-card-title" title="${escapeHtml(g.displayName)}">${escapeHtml(g.displayName)}</div>
-          <div class="game-card-meta">
-            <span>${g.hasBackup ? formatBytes(g.totalSize) : 'Not backed up'} • ${g.snapshots.length} snap${g.snapshots.length === 1 ? '' : 's'}</span>
-            <span>${timeAgo(g.lastBackupAt)}</span>
+    if (installed.length > 0) {
+      html += `
+        <div class="library-section">
+          <div class="library-section-head">
+            <div class="library-section-title">
+              <span class="dot idle"></span>
+              <span>Installed on This PC</span>
+              <span class="library-section-count">${installed.length}</span>
+            </div>
           </div>
+          <div class="games-grid">${installed.map((g) => buildGameCardHtml(g, syncing, signedIn)).join('')}</div>
         </div>
-      </div>
-    `;
-  }).join('');
+      `;
+    }
+    if (emu.length > 0) {
+      html += `
+        <div class="library-section">
+          <div class="library-section-head">
+            <div class="library-section-title">
+              <span class="dot" style="background:var(--blue);"></span>
+              <span>Emulator &amp; Achievement Saves</span>
+              <span class="library-section-count">${emu.length}</span>
+            </div>
+          </div>
+          <div class="games-grid">${emu.map((g) => buildGameCardHtml(g, syncing, signedIn)).join('')}</div>
+        </div>
+      `;
+    }
+    if (uninstalled.length > 0) {
+      html += `
+        <div class="library-section">
+          <div class="library-section-head">
+            <div class="library-section-title">
+              <span class="dot"></span>
+              <span>Hydra Account — Not Installed</span>
+              <span class="library-section-count">${uninstalled.length}</span>
+            </div>
+          </div>
+          <div class="games-grid">${uninstalled.map((g) => buildGameCardHtml(g, syncing, signedIn)).join('')}</div>
+        </div>
+      `;
+    }
+  } else {
+    html = `<div class="games-grid">${filtered.map((g) => buildGameCardHtml(g, syncing, signedIn)).join('')}</div>`;
+  }
 
-  grid.querySelectorAll('.game-card').forEach((card) => {
+  container.innerHTML = html;
+
+  container.querySelectorAll('.game-card').forEach((card) => {
     card.addEventListener('click', (e) => {
       if (e.target.closest('.js-quick-sync')) return;
       switchView('detail', card.dataset.game);
     });
   });
 
-  grid.querySelectorAll('.js-quick-sync').forEach((btn) => {
+  container.querySelectorAll('.js-quick-sync').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       apiPost('/api/sync', { game: btn.dataset.game });
+    });
+  });
+
+  container.querySelectorAll('.js-card-details').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      switchView('detail', btn.dataset.game);
     });
   });
 }
@@ -463,7 +589,21 @@ document.querySelectorAll('.pill').forEach((p) => {
 
 $('filter-search').addEventListener('input', (e) => {
   searchQuery = e.target.value;
+  $('filter-search-clear').classList.toggle('visible', searchQuery.length > 0);
   renderGamesGrid();
+});
+
+$('filter-search-clear').addEventListener('click', () => {
+  searchQuery = '';
+  $('filter-search').value = '';
+  $('filter-search-clear').classList.remove('visible');
+  $('filter-search').focus();
+  renderGamesGrid();
+});
+
+$('btn-refresh-hydra').addEventListener('click', async () => {
+  await apiPost('/api/hydra/refresh', {});
+  showToast('Hydra Library Refreshed', 'Synced your latest installed & account games from Hydra Launcher.', 'info');
 });
 
 // Top-left Google Profile / Sign In card

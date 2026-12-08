@@ -160,22 +160,28 @@
             </div>
 
             <div class="section-toolbar">
-              <div class="search-box">
+              <div class="search-box" style="max-width:400px;">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                <input class="input" id="filter-search" placeholder="Search your cloud library...">
+                <input class="input" id="filter-search" placeholder="Search all Hydra games to upload or restore saves..." style="padding-right:28px;">
+                <button class="search-clear-btn" id="filter-search-clear" type="button" title="Clear search">✕</button>
               </div>
               <div class="filter-pills">
-                <button class="pill active" data-filter="all">All</button>
-                <button class="pill" data-filter="games">Games</button>
+                <button class="pill active" data-filter="all">All <span id="pill-all-cnt"></span></button>
+                <button class="pill" data-filter="installed">Installed <span id="pill-inst-cnt"></span></button>
+                <button class="pill" data-filter="uninstalled">Not Installed <span id="pill-uninst-cnt"></span></button>
+                <button class="pill" data-filter="backedup">Backed Up <span id="pill-backed-cnt"></span></button>
                 <button class="pill" data-filter="emu">Emulator Saves</button>
               </div>
-              <button class="btn" id="btn-open-add">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                Add Game
-              </button>
+              <div style="display:flex;gap:7px;">
+                <button class="btn btn-sm" id="btn-refresh-hydra" title="Refresh Hydra Launcher Library">↻ Refresh</button>
+                <button class="btn btn-sm" id="btn-open-add">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                  Add Game
+                </button>
+              </div>
             </div>
 
-            <div class="games-grid" id="games-grid"></div>
+            <div id="games-container"></div>
           </section>
 
           <!-- View: Hydra-style Hero Game Detail -->

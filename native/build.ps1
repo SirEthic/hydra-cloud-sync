@@ -30,6 +30,7 @@ $cscArgs = @(
     '/reference:System.Web.Extensions.dll',
     "/reference:$WvDir\Microsoft.Web.WebView2.Core.dll",
     "/reference:$WvDir\Microsoft.Web.WebView2.WinForms.dll",
+    (Join-Path $NativeDir 'HydraDbReader.cs'),
     (Join-Path $NativeDir 'CloudBackend.cs'),
     (Join-Path $NativeDir 'HttpServer.cs'),
     (Join-Path $NativeDir 'Program.cs')
@@ -53,6 +54,6 @@ Write-Host "==> Building NSIS installer with $makensis..." -ForegroundColor Cyan
 & $makensis (Join-Path $NativeDir 'installer.nsi')
 if ($LASTEXITCODE -ne 0) { throw "NSIS build failed with exit code $LASTEXITCODE" }
 
-$installer = Get-Item (Join-Path $RootDir 'dist-native\Hydra-Cloud-Setup-2.0.0.exe')
+$installer = Get-Item (Join-Path $RootDir 'dist-native\Hydra-Cloud-Setup-2.1.0.exe')
 Write-Host ""
 Write-Host ("SUCCESS: $($installer.Name) -> " + [Math]::Round($installer.Length / 1MB, 2) + " MB (" + [Math]::Round($installer.Length / 1KB, 0) + " KB)") -ForegroundColor Green

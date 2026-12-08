@@ -694,6 +694,99 @@ html, body {
 .pill.active { background: #2a2a2a; color: var(--text-bright); border-color: var(--border-strong); }
 
 /* Hydra Cover Art Game Cards Grid */
+.sidebar-group-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 8px 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.sidebar-group-label:hover { color: var(--text-muted); }
+
+.library-section {
+  margin-bottom: 26px;
+}
+.library-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.library-section-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-bright);
+  letter-spacing: 0.01em;
+}
+.library-section-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-muted);
+}
+
+.game-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.card-action-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: #242424;
+  color: var(--text-bright);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.card-action-btn svg { width: 12.5px; height: 12.5px; flex-shrink: 0; }
+.card-action-btn:hover:not(:disabled) { background: #303030; border-color: rgba(255, 255, 255, 0.28); }
+.card-action-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.card-action-btn.primary {
+  background: var(--btn-white);
+  color: #141414;
+  border-color: transparent;
+}
+.card-action-btn.primary:hover:not(:disabled) { background: #ffffff; }
+
+.badge-installed { background: rgba(20, 35, 48, 0.88); color: #93c5fd; border: 1px solid rgba(147, 197, 253, 0.25); }
+
+.search-clear-btn {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 2px 5px;
+  display: none;
+}
+.search-clear-btn.visible { display: block; }
+.search-clear-btn:hover { color: var(--text-bright); }
+
 .games-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(272px, 1fr));

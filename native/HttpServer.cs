@@ -281,6 +281,13 @@ namespace HydraCloud
                     return;
                 }
 
+                if (path == "/api/hydra/refresh" && method == "POST")
+                {
+                    _backend.RefreshHydraLibrary(true);
+                    SendJson(res, new Dictionary<string, object> { { "ok", true } }, 200);
+                    return;
+                }
+
                 if (path == "/api/open-ui" && method == "POST")
                 {
                     if (_backend.OnOpenUi != null) _backend.OnOpenUi();
