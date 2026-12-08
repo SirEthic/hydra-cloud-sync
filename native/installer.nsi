@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 Name "Hydra Cloud"
-OutFile "..\dist-native\Hydra-Cloud-Setup-2.1.0.exe"
+OutFile "..\dist-native\Hydra-Cloud-Setup-2.1.1.exe"
 InstallDir "$LOCALAPPDATA\Programs\Hydra Cloud"
 InstallDirRegKey HKCU "Software\HydraCloud" "InstallDir"
 RequestExecutionLevel user
@@ -36,7 +36,7 @@ Section "Install"
 
   ; Register in Windows Installed Apps (Add/Remove Programs)
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HydraCloud" "DisplayName" "Hydra Cloud"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HydraCloud" "DisplayVersion" "2.1.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HydraCloud" "DisplayVersion" "2.1.1"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HydraCloud" "Publisher" "SirEthic"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HydraCloud" "DisplayIcon" "$INSTDIR\assets\icon.ico"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\HydraCloud" "UninstallString" '"$INSTDIR\Uninstall Hydra Cloud.exe"'

@@ -54,6 +54,6 @@ Write-Host "==> Building NSIS installer with $makensis..." -ForegroundColor Cyan
 & $makensis (Join-Path $NativeDir 'installer.nsi')
 if ($LASTEXITCODE -ne 0) { throw "NSIS build failed with exit code $LASTEXITCODE" }
 
-$installer = Get-Item (Join-Path $RootDir 'dist-native\Hydra-Cloud-Setup-2.1.0.exe')
+$installer = Get-Item (Join-Path $RootDir 'dist-native\Hydra-Cloud-Setup-2.1.1.exe')
 Write-Host ""
 Write-Host ("SUCCESS: $($installer.Name) -> " + [Math]::Round($installer.Length / 1MB, 2) + " MB (" + [Math]::Round($installer.Length / 1KB, 0) + " KB)") -ForegroundColor Green

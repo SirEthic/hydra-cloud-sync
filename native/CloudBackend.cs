@@ -1651,6 +1651,84 @@ namespace HydraCloud
             return null;
         }
 
+        private string LookupSteamAppIdForGame(string gameName)
+        {
+            if (string.IsNullOrWhiteSpace(gameName)) return null;
+            string sid;
+            if (_manifestSteamIds.TryGetValue(gameName, out sid) && !string.IsNullOrEmpty(sid)) return sid;
+            lock (_hydraLock)
+            {
+                foreach (var rec in _hydraGames)
+                {
+                    if (string.Equals(rec.Shop, "steam", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(rec.ObjectId))
+                    {
+                        string canon = ResolveHydraCanonicalName(rec);
+                        if (string.Equals(canon, gameName, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(rec.Title, gameName, StringComparison.OrdinalIgnoreCase))
+                            return rec.ObjectId;
+                    }
+                }
+            }
+            return null;
+        }
+
+        public void EnsurePerGameEmulatorExtension(string gameName)
+        {
+            if (string.IsNullOrWhiteSpace(gameName)) return;
+            if (EmulatorMeta.ContainsKey(gameName)) return;
+
+            string appId = LookupSteamAppIdForGame(gameName);
+            if (string.IsNullOrEmpty(appId) || !Regex.IsMatch(appId, @"^\d+$")) return;
+
+            try
+            {
+                if (!File.Exists(LudusaviConfigPath)) EnsureLudusaviConfigured(ReadActiveRemoteId());
+                string yaml = File.ReadAllText(LudusaviConfigPath, Encoding.UTF8);
+
+                // Skip if a customGames entry for this game already exists
+                string quotedName = ToJson(gameName);
+                if (yaml.IndexOf("- name: " + quotedName, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    yaml.IndexOf("- name: " + gameName + "\r", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    yaml.IndexOf("- name: " + gameName + "\n", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return;
+                }
+
+                string[] emuPaths = new string[]
+                {
+                    "<winPublic>/Documents/Steam/RUNE/" + appId,
+                    "<winPublic>/Documents/Steam/CODEX/" + appId,
+                    "<winAppData>/Steam/CODEX/" + appId,
+                    "<winAppData>/Goldberg SteamEmu Saves/" + appId,
+                    "<winAppData>/GSE Saves/" + appId,
+                    "<winPublic>/Documents/OnlineFix/" + appId,
+                    "<winPublic>/Documents/EMPRESS/" + appId,
+                    "<winAppData>/EMPRESS/" + appId,
+                    "<winProgramData>/RLD!/" + appId,
+                    "<winAppData>/FLT/" + appId,
+                    "<winAppData>/SmartSteamEmu/" + appId
+                };
+
+                var sb = new StringBuilder();
+                sb.AppendLine("  - name: " + quotedName);
+                sb.AppendLine("    integration: extend");
+                sb.AppendLine("    files:");
+                foreach (string p in emuPaths) sb.AppendLine("      - \"" + p + "\"");
+                sb.Append("    registry: []");
+
+                if (Regex.IsMatch(yaml, @"^customGames:\s*\[\]\s*$", RegexOptions.Multiline))
+                    yaml = Regex.Replace(yaml, @"^customGames:\s*\[\]\s*$", "customGames:\n" + sb.ToString(), RegexOptions.Multiline);
+                else if (Regex.IsMatch(yaml, @"^customGames:\s*$", RegexOptions.Multiline))
+                    yaml = yaml.TrimEnd() + "\n" + sb.ToString() + "\n";
+                else
+                    yaml = yaml.TrimEnd() + "\ncustomGames:\n" + sb.ToString() + "\n";
+
+                File.WriteAllText(LudusaviConfigPath, yaml, Utf8NoBom);
+                AddLog("Linked per-game achievement & emulator folders (AppID " + appId + ") for \"" + gameName + "\".", "INFO");
+            }
+            catch { }
+        }
+
         // --- Sync, Pull, Restore ---
         public async Task<Dictionary<string, object>> PerformSyncAsync(string singleGame, List<string> candidates, List<string> exePaths, string reason)
         {
@@ -1699,13 +1777,18 @@ namespace HydraCloud
                 }
                 else if (!string.IsNullOrEmpty(matchedTitle))
                 {
-                    foreach (string b in GetCfgStringList("emulatorSaveBuckets", DefaultBuckets)) addTarget(b);
+                    // Per-game AppID extension already includes this game's own Steam emulator achievements;
+                    // only include UplayEmu bucket when auto-syncing to avoid cross-PC conflicts on shared Steam buckets.
+                    addTarget("Hydra - Goldberg UplayEmu Saves");
                 }
                 else
                 {
                     foreach (string g in GetCfgStringList("trackedGames", new string[0])) addTarget(g);
                     foreach (string b in GetCfgStringList("emulatorSaveBuckets", DefaultBuckets)) addTarget(b);
                 }
+
+                // Ensure every Steam game being backed up includes its own per-AppID achievement/emulator folder
+                foreach (string t in targets) EnsurePerGameEmulatorExtension(t);
 
                 if (singleGame == null ||
                     (!string.IsNullOrEmpty(matchedTitle) && matchedTitle.IndexOf("Spider-Man 2", StringComparison.OrdinalIgnoreCase) >= 0) ||
