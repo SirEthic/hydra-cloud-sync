@@ -30,6 +30,7 @@ namespace HydraCloud
         public string ExePath;
         public string WindowTitle;
         public string DisplayName;
+        public bool ExactTitleKnown;
     }
 
     public class CloudBackend
@@ -79,8 +80,8 @@ namespace HydraCloud
         private readonly HashSet<string> _pendingIcons = new HashSet<string>();
 
         private List<string> _manifestTitles = new List<string>();
-        private readonly Dictionary<string, string> _manifestSteamIds = new Dictionary<string, string>();
-        private readonly Dictionary<string, string> _steamIdToTitle = new Dictionary<string, string>();
+        private Dictionary<string, string> _manifestSteamIds = new Dictionary<string, string>();
+        private Dictionary<string, string> _steamIdToTitle = new Dictionary<string, string>();
         private List<HydraGameRecord> _hydraGames = new List<HydraGameRecord>();
         private DateTime _lastHydraRefresh = DateTime.MinValue;
         private DateTime _lastHydraDbWrite = DateTime.MinValue;
@@ -121,7 +122,8 @@ namespace HydraCloud
             "hydra.exe", "hydra neo.exe", "7z.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
             "wscript.exe", "cscript.exe", "crashpad_handler.exe", "aria2c.exe",
             "ludusavi.exe", "rclone.exe", "python.exe", "pythonw.exe", "node.exe",
-            "msedge.exe", "msedgewebview2.exe", "explorer.exe", "werfault.exe",
+            "msedge.exe", "msedgewebview2.exe", "elevation_service.exe", "identity_helper.exe",
+            "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "explorer.exe", "werfault.exe",
             "setup.exe", "unins000.exe", "dxsetup.exe", "vcredist_x64.exe",
             "vcredist_x86.exe", "vc_redist.x64.exe", "vc_redist.x86.exe",
             "unitycrashhandler64.exe", "unitycrashhandler32.exe", "crashreportclient.exe",
@@ -600,6 +602,28 @@ namespace HydraCloud
                 if (File.Exists(LudusaviManifestPath))
                 {
                     LoadManifestIndex();
+                    try
+                    {
+                        DateTime lastWrite = File.GetLastWriteTimeUtc(LudusaviManifestPath);
+                        if ((DateTime.UtcNow - lastWrite).TotalDays >= 7.0)
+                        {
+                            var _ = Task.Run(async delegate
+                            {
+                                try
+                                {
+                                    var upd = await RunCommandAsync(LudusaviPath, new string[] { "manifest", "update" }, 90000, null);
+                                    if (upd.ExitCode == 0)
+                                    {
+                                        LoadManifestIndex();
+                                        RefreshHydraLibrary(true);
+                                        AddLog("Auto-updated game save manifest (" + ManifestCount.ToString("N0") + " games).", "INFO");
+                                    }
+                                }
+                                catch { }
+                            });
+                        }
+                    }
+                    catch { }
                 }
                 else
                 {
@@ -1022,6 +1046,8 @@ namespace HydraCloud
             try
             {
                 var titles = new List<string>(55000);
+                var steamIds = new Dictionary<string, string>(StringComparer.Ordinal);
+                var idToTitle = new Dictionary<string, string>(StringComparer.Ordinal);
                 string currentTitle = null;
                 bool inSteam = false;
 
@@ -1060,8 +1086,8 @@ namespace HydraCloud
                                 string id = line.Substring(7).Trim();
                                 if (Regex.IsMatch(id, @"^\d+$"))
                                 {
-                                    _manifestSteamIds[currentTitle] = id;
-                                    if (!_steamIdToTitle.ContainsKey(id)) _steamIdToTitle[id] = currentTitle;
+                                    steamIds[currentTitle] = id;
+                                    if (!idToTitle.ContainsKey(id)) idToTitle[id] = currentTitle;
                                 }
                                 inSteam = false;
                             }
@@ -1069,6 +1095,8 @@ namespace HydraCloud
                         }
                     }
                 }
+                _manifestSteamIds = steamIds;
+                _steamIdToTitle = idToTitle;
                 _manifestTitles = titles;
                 ManifestCount = titles.Count;
                 AddLog("Indexed " + titles.Count.ToString("N0") + " games & Steam cover art.", "INFO");
@@ -1586,10 +1614,48 @@ namespace HydraCloud
             return exact.Concat(colon).Concat(prefix).Concat(word).Take(limit).ToList();
         }
 
+        private static string NormalizeExePath(string p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return "";
+            try { return Path.GetFullPath(p.Trim().Trim('"')).TrimEnd('\\', '/').ToLowerInvariant(); }
+            catch { return p.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\').ToLowerInvariant(); }
+        }
+
         private async Task<string> ResolveLudusaviTitleAsync(List<string> candidates, List<string> exePaths)
         {
             if (exePaths != null)
             {
+                // Stage 0: Exact match against known installed Hydra library executable paths
+                List<HydraGameRecord> hydraSnap;
+                lock (_hydraLock) { hydraSnap = new List<HydraGameRecord>(_hydraGames); }
+                foreach (string exe in exePaths)
+                {
+                    string normExe = NormalizeExePath(exe);
+                    if (string.IsNullOrEmpty(normExe)) continue;
+                    foreach (var rec in hydraSnap)
+                    {
+                        if (!rec.Installed || string.IsNullOrWhiteSpace(rec.ExecutablePath)) continue;
+                        if (string.Equals(NormalizeExePath(rec.ExecutablePath), normExe, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!string.IsNullOrEmpty(rec.ObjectId) && string.Equals(rec.Shop, "steam", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string mapped;
+                                if (_steamIdToTitle.TryGetValue(rec.ObjectId, out mapped) && !string.IsNullOrEmpty(mapped))
+                                {
+                                    AddLog("Matched Hydra library game (AppID " + rec.ObjectId + ") -> \"" + mapped + "\"", "INFO");
+                                    return mapped;
+                                }
+                            }
+                            string canon = ResolveHydraCanonicalName(rec);
+                            if (!string.IsNullOrEmpty(canon) && _manifestSteamIds.ContainsKey(canon))
+                            {
+                                AddLog("Matched Hydra library game -> \"" + canon + "\"", "INFO");
+                                return canon;
+                            }
+                        }
+                    }
+                }
+
                 foreach (string exe in exePaths)
                 {
                     string appId = DetectSteamAppIdFromExe(exe);
@@ -2142,7 +2208,51 @@ namespace HydraCloud
                 DateTime latestDbWrite = HydraDbReader.GetHydraDbLastWriteUtc();
                 if (latestDbWrite > _lastHydraDbWrite) RefreshHydraLibrary(true);
                 else if ((DateTime.UtcNow - _lastHydraRefresh).TotalSeconds >= 30) RefreshHydraLibrary(false);
-                if (!hydraOpen && _activePids.Count == 0) return;
+
+                // Build lookup of known installed Hydra game executables (for tracking detached & direct launches too)
+                var hiddenSet = new HashSet<string>(GetCfgStringList("hiddenGames", new string[0]), StringComparer.OrdinalIgnoreCase);
+                var knownExeToHydra = new Dictionary<string, HydraGameRecord>(StringComparer.OrdinalIgnoreCase);
+                var knownProcNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                lock (_hydraLock)
+                {
+                    foreach (var rec in _hydraGames)
+                    {
+                        if (!rec.Installed || string.IsNullOrWhiteSpace(rec.ExecutablePath)) continue;
+                        string canon = ResolveHydraCanonicalName(rec);
+                        if ((!string.IsNullOrEmpty(canon) && hiddenSet.Contains(canon)) ||
+                            (!string.IsNullOrEmpty(rec.Title) && hiddenSet.Contains(rec.Title)))
+                            continue;
+                        string norm = NormalizeExePath(rec.ExecutablePath);
+                        if (!string.IsNullOrEmpty(norm) && !knownExeToHydra.ContainsKey(norm))
+                        {
+                            knownExeToHydra[norm] = rec;
+                            try
+                            {
+                                string baseName = Path.GetFileNameWithoutExtension(rec.ExecutablePath);
+                                if (!string.IsNullOrWhiteSpace(baseName)) knownProcNames.Add(baseName);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
+                if (!hydraOpen && _activePids.Count == 0)
+                {
+                    if (knownProcNames.Count == 0) return;
+                    bool anyKnownRunning = false;
+                    foreach (string pn in knownProcNames)
+                    {
+                        try
+                        {
+                            var procs = Process.GetProcessesByName(pn);
+                            if (procs.Length > 0) anyKnownRunning = true;
+                            foreach (var p in procs) p.Dispose();
+                            if (anyKnownRunning) break;
+                        }
+                        catch { }
+                    }
+                    if (!anyKnownRunning) return;
+                }
 
                 var byPid = new Dictionary<int, Tuple<int, string, string>>();
                 var hydraPids = new HashSet<int>();
@@ -2164,9 +2274,8 @@ namespace HydraCloud
                     }
                 }
 
-                var ignored = new HashSet<string>(GetCfgStringList("ignoredProcessNames", DefaultIgnored), StringComparer.OrdinalIgnoreCase);
-                ignored.Add("hydra neo.exe");
-                ignored.Add("7z.exe");
+                var ignored = new HashSet<string>(DefaultIgnored, StringComparer.OrdinalIgnoreCase);
+                foreach (string ig in GetCfgStringList("ignoredProcessNames", null)) ignored.Add(ig);
                 string localPrograms = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
                 string hydraDir = Path.Combine(localPrograms, "hydra");
                 string hydraNeoDir = Path.Combine(localPrograms, "Hydra Neo");
@@ -2179,32 +2288,53 @@ namespace HydraCloud
                     string name = kv.Value.Item2;
                     string exe = kv.Value.Item3;
                     if (_activePids.ContainsKey(pid)) continue;
-                    if (!hydraPids.Contains(ppid) && !_activePids.ContainsKey(ppid)) continue;
+
+                    string normExe = NormalizeExePath(exe);
+                    HydraGameRecord matchedHydra = null;
+                    if (!string.IsNullOrEmpty(normExe)) knownExeToHydra.TryGetValue(normExe, out matchedHydra);
+                    bool isHydraChild = hydraPids.Contains(ppid) || _activePids.ContainsKey(ppid);
+
+                    if (matchedHydra == null && !isHydraChild) continue;
                     if (ignored.Contains(name)) continue;
-                    if (!string.IsNullOrEmpty(exe) &&
+                    if (matchedHydra == null && !string.IsNullOrEmpty(exe) &&
                         (exe.StartsWith(hydraDir, StringComparison.OrdinalIgnoreCase) ||
                          exe.StartsWith(hydraNeoDir, StringComparison.OrdinalIgnoreCase) ||
-                         exe.StartsWith(winDir, StringComparison.OrdinalIgnoreCase)))
+                         exe.StartsWith(winDir, StringComparison.OrdinalIgnoreCase) ||
+                         exe.IndexOf(@"\Microsoft\EdgeWebView\", StringComparison.OrdinalIgnoreCase) >= 0))
                         continue;
 
                     string winTitle = "";
                     try { using (var p = Process.GetProcessById(pid)) winTitle = p.MainWindowTitle ?? ""; } catch { }
 
                     var cands = ExtractCandidates(exe, winTitle);
+                    string immediateTitle = null;
+                    if (matchedHydra != null)
+                    {
+                        string hydraCanon = ResolveHydraCanonicalName(matchedHydra);
+                        immediateTitle = !string.IsNullOrEmpty(hydraCanon) ? hydraCanon : matchedHydra.Title;
+                        if (!string.IsNullOrWhiteSpace(matchedHydra.Title) && !_sessionCandidates.Contains(matchedHydra.Title))
+                            _sessionCandidates.Insert(0, matchedHydra.Title);
+                        if (!string.IsNullOrWhiteSpace(immediateTitle) && !_sessionCandidates.Contains(immediateTitle))
+                            _sessionCandidates.Insert(0, immediateTitle);
+                    }
+                    else
+                    {
+                        string appId = DetectSteamAppIdFromExe(exe);
+                        if (!string.IsNullOrEmpty(appId)) _steamIdToTitle.TryGetValue(appId, out immediateTitle);
+                    }
+
                     foreach (string c in cands) if (!_sessionCandidates.Contains(c)) _sessionCandidates.Add(c);
                     if (!string.IsNullOrEmpty(exe) && !_sessionExePaths.Contains(exe)) _sessionExePaths.Add(exe);
 
-                    string appId = DetectSteamAppIdFromExe(exe);
-                    string immediateTitle = null;
-                    if (!string.IsNullOrEmpty(appId)) _steamIdToTitle.TryGetValue(appId, out immediateTitle);
-                    string display = immediateTitle ?? (cands.Count > 0 ? cands[0] : name);
+                    bool exactKnown = !string.IsNullOrEmpty(immediateTitle);
+                    string display = exactKnown ? immediateTitle : (cands.Count > 0 ? cands[0] : name);
 
-                    _activePids[pid] = new ActiveGameProc { Pid = pid, Name = name, ExePath = exe, WindowTitle = winTitle, DisplayName = display };
+                    _activePids[pid] = new ActiveGameProc { Pid = pid, Name = name, ExePath = exe, WindowTitle = winTitle, DisplayName = display, ExactTitleKnown = exactKnown };
                     if (_exitSyncTimer != null) { _exitSyncTimer.Dispose(); _exitSyncTimer = null; }
 
                     ActiveGame = new Dictionary<string, object> { { "displayName", display }, { "exePath", exe }, { "startedAt", DateTime.UtcNow.ToString("o") } };
                     if (!SyncActive) { Status = "playing"; StatusText = "Playing: " + display; }
-                    AddLog("Detected Hydra game launched: " + display, "INFO");
+                    AddLog((matchedHydra != null && !isHydraChild ? "Detected installed game launched: " : "Detected Hydra game launched: ") + display, "INFO");
                     BroadcastState();
                 }
 
@@ -2231,14 +2361,22 @@ namespace HydraCloud
                                     {
                                         info.WindowTitle = p.MainWindowTitle;
                                         var cands = ExtractCandidates(info.ExePath, info.WindowTitle);
-                                        for (int i = cands.Count - 1; i >= 0; i--)
-                                            if (!_sessionCandidates.Contains(cands[i])) _sessionCandidates.Insert(0, cands[i]);
-                                        if (cands.Count > 0)
+                                        if (!info.ExactTitleKnown)
                                         {
-                                            info.DisplayName = cands[0];
-                                            if (ActiveGame != null) ActiveGame["displayName"] = info.DisplayName;
-                                            if (!SyncActive) StatusText = "Playing: " + info.DisplayName;
-                                            BroadcastState();
+                                            for (int i = cands.Count - 1; i >= 0; i--)
+                                                if (!_sessionCandidates.Contains(cands[i])) _sessionCandidates.Insert(0, cands[i]);
+                                            if (cands.Count > 0)
+                                            {
+                                                info.DisplayName = cands[0];
+                                                if (ActiveGame != null) ActiveGame["displayName"] = info.DisplayName;
+                                                if (!SyncActive) StatusText = "Playing: " + info.DisplayName;
+                                                BroadcastState();
+                                            }
+                                        }
+                                        else
+                                        {
+                                            foreach (string c in cands)
+                                                if (!_sessionCandidates.Contains(c)) _sessionCandidates.Add(c);
                                         }
                                     }
                                 }
