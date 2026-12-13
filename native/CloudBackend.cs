@@ -83,6 +83,7 @@ namespace HydraCloud
         private readonly Dictionary<string, string> _steamIdToTitle = new Dictionary<string, string>();
         private List<HydraGameRecord> _hydraGames = new List<HydraGameRecord>();
         private DateTime _lastHydraRefresh = DateTime.MinValue;
+        private DateTime _lastHydraDbWrite = DateTime.MinValue;
         private readonly object _hydraLock = new object();
 
         private readonly Dictionary<int, ActiveGameProc> _activePids = new Dictionary<int, ActiveGameProc>();
@@ -117,7 +118,7 @@ namespace HydraCloud
 
         private static readonly string[] DefaultIgnored = new string[]
         {
-            "hydra.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+            "hydra.exe", "hydra neo.exe", "7z.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
             "wscript.exe", "cscript.exe", "crashpad_handler.exe", "aria2c.exe",
             "ludusavi.exe", "rclone.exe", "python.exe", "pythonw.exe", "node.exe",
             "msedge.exe", "msedgewebview2.exe", "explorer.exe", "werfault.exe",
@@ -573,11 +574,13 @@ namespace HydraCloud
         {
             try
             {
+                DateTime dbWrite = HydraDbReader.GetHydraDbLastWriteUtc();
                 var list = HydraDbReader.ReadHydraLibrary();
                 lock (_hydraLock)
                 {
                     _hydraGames = list;
                     _lastHydraRefresh = DateTime.UtcNow;
+                    _lastHydraDbWrite = dbWrite;
                 }
                 if (broadcast) BroadcastState();
             }
@@ -2063,10 +2066,18 @@ namespace HydraCloud
 
         public bool OpenHydraLauncher()
         {
-            string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "hydra", "Hydra.exe");
-            if (File.Exists(exe))
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string[] candidates = new string[]
             {
-                try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true }); return true; } catch { }
+                Path.Combine(localApp, "Programs", "Hydra Neo", "Hydra Neo.exe"),
+                Path.Combine(localApp, "Programs", "hydra", "Hydra.exe")
+            };
+            foreach (string exe in candidates)
+            {
+                if (File.Exists(exe))
+                {
+                    try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true }); return true; } catch { }
+                }
             }
             return false;
         }
@@ -2128,7 +2139,9 @@ namespace HydraCloud
                 foreach (var hp in hydraNeoProcs) hp.Dispose();
 
                 if (hydraOpen != HydraRunning) { HydraRunning = hydraOpen; BroadcastState(); }
-                if ((DateTime.UtcNow - _lastHydraRefresh).TotalSeconds >= 30) RefreshHydraLibrary(false);
+                DateTime latestDbWrite = HydraDbReader.GetHydraDbLastWriteUtc();
+                if (latestDbWrite > _lastHydraDbWrite) RefreshHydraLibrary(true);
+                else if ((DateTime.UtcNow - _lastHydraRefresh).TotalSeconds >= 30) RefreshHydraLibrary(false);
                 if (!hydraOpen && _activePids.Count == 0) return;
 
                 var byPid = new Dictionary<int, Tuple<int, string, string>>();
@@ -2152,7 +2165,11 @@ namespace HydraCloud
                 }
 
                 var ignored = new HashSet<string>(GetCfgStringList("ignoredProcessNames", DefaultIgnored), StringComparer.OrdinalIgnoreCase);
-                string hydraDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "hydra");
+                ignored.Add("hydra neo.exe");
+                ignored.Add("7z.exe");
+                string localPrograms = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
+                string hydraDir = Path.Combine(localPrograms, "hydra");
+                string hydraNeoDir = Path.Combine(localPrograms, "Hydra Neo");
                 string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
 
                 foreach (var kv in byPid)
@@ -2165,7 +2182,9 @@ namespace HydraCloud
                     if (!hydraPids.Contains(ppid) && !_activePids.ContainsKey(ppid)) continue;
                     if (ignored.Contains(name)) continue;
                     if (!string.IsNullOrEmpty(exe) &&
-                        (exe.StartsWith(hydraDir, StringComparison.OrdinalIgnoreCase) || exe.StartsWith(winDir, StringComparison.OrdinalIgnoreCase)))
+                        (exe.StartsWith(hydraDir, StringComparison.OrdinalIgnoreCase) ||
+                         exe.StartsWith(hydraNeoDir, StringComparison.OrdinalIgnoreCase) ||
+                         exe.StartsWith(winDir, StringComparison.OrdinalIgnoreCase)))
                         continue;
 
                     string winTitle = "";

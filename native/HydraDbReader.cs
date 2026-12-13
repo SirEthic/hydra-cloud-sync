@@ -300,12 +300,70 @@ namespace HydraCloud
             }
         }
 
+        public static string ResolveActiveHydraDbDir()
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string[] candidates = new string[]
+            {
+                Path.Combine(appData, "hydralauncher-native", "hydra-db"),
+                Path.Combine(appData, "hydralauncher", "hydra-db")
+            };
+
+            string bestDir = null;
+            DateTime bestTime = DateTime.MinValue;
+
+            foreach (string dir in candidates)
+            {
+                if (!Directory.Exists(dir)) continue;
+                DateTime latest = Directory.GetLastWriteTimeUtc(dir);
+                try
+                {
+                    foreach (string f in Directory.GetFiles(dir))
+                    {
+                        string ext = Path.GetExtension(f);
+                        if (ext.Equals(".ldb", StringComparison.OrdinalIgnoreCase) || ext.Equals(".log", StringComparison.OrdinalIgnoreCase))
+                        {
+                            DateTime ft = File.GetLastWriteTimeUtc(f);
+                            if (ft > latest) latest = ft;
+                        }
+                    }
+                }
+                catch { }
+                if (bestDir == null || latest > bestTime)
+                {
+                    bestDir = dir;
+                    bestTime = latest;
+                }
+            }
+            return bestDir;
+        }
+
+        public static DateTime GetHydraDbLastWriteUtc()
+        {
+            string dbDir = ResolveActiveHydraDbDir();
+            if (string.IsNullOrEmpty(dbDir) || !Directory.Exists(dbDir)) return DateTime.MinValue;
+            DateTime latest = Directory.GetLastWriteTimeUtc(dbDir);
+            try
+            {
+                foreach (string f in Directory.GetFiles(dbDir))
+                {
+                    string ext = Path.GetExtension(f);
+                    if (ext.Equals(".ldb", StringComparison.OrdinalIgnoreCase) || ext.Equals(".log", StringComparison.OrdinalIgnoreCase))
+                    {
+                        DateTime ft = File.GetLastWriteTimeUtc(f);
+                        if (ft > latest) latest = ft;
+                    }
+                }
+            }
+            catch { }
+            return latest;
+        }
+
         public static List<HydraGameRecord> ReadHydraLibrary()
         {
             var result = new List<HydraGameRecord>();
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            string dbDir = Path.Combine(appData, "hydralauncher", "hydra-db");
-            if (!Directory.Exists(dbDir)) return result;
+            string dbDir = ResolveActiveHydraDbDir();
+            if (string.IsNullOrEmpty(dbDir) || !Directory.Exists(dbDir)) return result;
 
             var kvMap = new Dictionary<string, Tuple<long, bool, string>>();
             try
